@@ -1,6 +1,7 @@
 #include "Analyzer.h"
 #include "Separator.h"
 #include <juce_dsp/juce_dsp.h>
+#include <juce_dsp/juce_dsp.h>
 #include <algorithm>
 #include <cmath>
 #include <numeric>
@@ -935,12 +936,56 @@ Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const Analysi
                 float maxRel = 0.0f;
                 auto pair = [&] (int a, int b) { return (stemG == a && stemH == b) || (stemG == b && stemH == a); };
                 if (pair (stemKick, stemPerc) || pair (stemKick, stemSnare) || pair (stemSnare, stemPerc)) maxRel = 0.6f;
-                else if (pair (stemSnare, stemHats)) maxRel = 0.35f;
+                else if (pair (stemSnare, stemHats) || pair (stemPerc, stemHats)) maxRel = 0.35f;
                 if (rel >= maxRel) continue;
                 const float relG = g.level / (medLevel[(size_t) g.sound] + 1e-20f);
                 if (relG >= 0.6f && relG > rel * 1.5f) { drop[i] = true; break; }
             }
         }
+        // fugas por comportamiento: si casi todos los golpes de un sonido (p.ej. la conga) tienen
+        // un "golpe" en otro stem cercano en frecuencia (p.ej. hi-hats) en el mismo instante, y ese
+        // golpe sube y baja de volumen junto con el original, es una fuga y no un sonido real.
+        {
+            struct PairRule { int from, to; };
+            const PairRule rules[] = { { stemPerc, stemHats }, { stemSnare, stemHats }, { stemKick, stemPerc },
+                                       { stemKick, stemSnare }, { stemPerc, stemSnare }, { stemSnare, stemPerc } };
+            for (size_t so = 0; so < out.sounds.size(); ++so)
+                for (auto rule : rules)
+                {
+                    if (out.sounds[so].stem != rule.from) continue;
+                    std::vector<std::pair<size_t, size_t>> pairs; // (golpe origen, golpe acompanante)
+                    int total = 0;
+                    for (size_t i = 0; i < out.hits.size(); ++i)
+                    {
+                        if (out.hits[i].sound != (int) so || drop[i]) continue;
+                        ++total;
+                        for (size_t j = 0; j < out.hits.size(); ++j)
+                            if (! drop[j] && std::abs (out.hits[j].position - out.hits[i].position) <= tol
+                                && out.sounds[(size_t) out.hits[j].sound].stem == rule.to)
+                            { pairs.push_back ({ i, j }); break; }
+                    }
+                    if (total < 3 || (double) pairs.size() < 0.75 * total || pairs.size() < 3) continue;
+                    // correlacion de volumen (en dB) entre el golpe y su acompanante
+                    double mx = 0, my = 0;
+                    for (auto& [i, j] : pairs) { mx += std::log (out.hits[i].level + 1e-12); my += std::log (out.hits[j].level + 1e-12); }
+                    mx /= pairs.size(); my /= pairs.size();
+                    double sxy = 0, sxx = 0, syy = 0;
+                    for (auto& [i, j] : pairs)
+                    {
+                        const double dx = std::log (out.hits[i].level + 1e-12) - mx, dy = std::log (out.hits[j].level + 1e-12) - my;
+                        sxy += dx * dy; sxx += dx * dx; syy += dy * dy;
+                    }
+                    const double corr = sxy / std::sqrt (sxx * syy + 1e-30);
+                    // si las fuerzas casi no varian, la correlacion no dice nada: se acepta la cobertura total
+                    const bool flat = std::sqrt (sxx / pairs.size()) < 0.08;
+                    DBG_C ("comportamiento %s -> stem %d: %d/%d acompanados, corr %.2f%s\n", out.sounds[so].label.toRawUTF8(),
+                           rule.to, (int) pairs.size(), total, corr, flat ? " (plano)" : "");
+                    const bool all = pairs.size() == (size_t) total;
+                    if (corr >= 0.75 || (all && total >= 4 && corr >= 0.4) || (flat && all))
+                        for (auto& [i, j] : pairs) drop[j] = true;
+                }
+        }
+
         std::vector<Hit> kept;
         for (size_t i = 0; i < out.hits.size(); ++i) if (! drop[i]) kept.push_back (out.hits[i]);
         out.hits = std::move (kept);

@@ -165,7 +165,8 @@ Stems separate (const juce::AudioBuffer<float>& mono, double sr, bool removeHarm
         const double hatSpec = std::pow (hz / (hz + 6000.0), 4.0) + 0.002;
         // percusion tonal (congas, bongos, toms): tono en graves-medios con algo de armonicos
         const double percSpec = std::exp (-0.5 * std::pow ((lg - std::log (330.0)) / 0.45, 2.0))
-                              + 0.3 * std::exp (-0.5 * std::pow ((lg - std::log (900.0)) / 0.5, 2.0)) + 0.01;
+                              + 0.3 * std::exp (-0.5 * std::pow ((lg - std::log (900.0)) / 0.5, 2.0))
+                              + 0.15 * std::exp (-0.5 * std::pow ((lg - std::log (3000.0)) / 0.5, 2.0)) + 0.01;
         for (int t = 0; t < T; ++t)
         {
             const double ts = t * hopSec;
@@ -176,8 +177,10 @@ Stems separate (const juce::AudioBuffer<float>& mono, double sr, bool removeHarm
         }
         support[(size_t) 0 * (size_t) F + (size_t) f] = (float) (hz < 200 ? 1.0 : std::max (0.01, std::pow (200.0 / hz, 2.0)));
         support[(size_t) 1 * (size_t) F + (size_t) f] = (float) (hz < 90 ? 0.15 : 1.0);
-        support[(size_t) 2 * (size_t) F + (size_t) f] = (float) (hz > 4000 ? 1.0 : hz > 1500 ? std::pow ((hz - 1500) / 2500.0, 2.0) + 0.01 : 0.01);
-        support[(size_t) 3 * (size_t) F + (size_t) f] = (float) (hz < 100 ? 0.05 : hz < 3000 ? 1.0 : std::max (0.02, std::pow (3000.0 / hz, 2.0)));
+        // hi-hats: solo agudos de verdad (el slap de una conga o bongo no debe caer aqui)
+        support[(size_t) 2 * (size_t) F + (size_t) f] = (float) (hz > 6000 ? 1.0 : hz > 3000 ? std::pow ((hz - 3000) / 3000.0, 2.0) + 0.005 : 0.005);
+        // percusion tonal: tono grave-medio y tambien el ataque brillante (slap) hasta ~7 kHz
+        support[(size_t) 3 * (size_t) F + (size_t) f] = (float) (hz < 100 ? 0.05 : hz < 7000 ? 1.0 : std::max (0.02, std::pow (7000.0 / hz, 2.0)));
     }
     auto normaliseW = [&]
     {

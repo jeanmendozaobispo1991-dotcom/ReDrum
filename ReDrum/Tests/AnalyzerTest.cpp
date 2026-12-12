@@ -60,6 +60,13 @@ juce::AudioBuffer<float> makeSound (const juce::String& type, double sr)
             const double f = 330 + 60 * std::exp (-t * 60);
             phase += 2 * juce::MathConstants<double>::pi * f / sr;
             v = (float) (0.8 * std::sin (phase) * std::exp (-t * 14));
+            if (std::getenv ("REDRUM_SLAP") != nullptr)
+            {
+                // ataque brillante como el slap de una conga real (ruido 1.5-7 kHz)
+                lp1.a = coef (7000, sr); hp1.a = coef (1500, sr);
+                const float nz = noise(); const float l = lp1.lp (nz); const float h = l - hp1.lp (l);
+                v += (float) (0.9 * h * std::exp (-t * 60));
+            }
         }
         x[i] = v;
     }
