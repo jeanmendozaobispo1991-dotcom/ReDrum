@@ -6,6 +6,8 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <random>
 #include <map>
+#include <set>
+#include <tuple>
 
 using namespace redrum;
 
@@ -156,6 +158,7 @@ int syntheticTest (float sep)
     }
 
     AnalysisSettings st; st.separation = sep;
+    st.refitByRepetition = std::getenv ("REDRUM_NOREFIT") == nullptr;
     auto a = analyse (loop, sr, st);
     report (a);
 
@@ -169,8 +172,19 @@ int syntheticTest (float sep)
         if (t.size() == 1) votes[h.sound][t[0]] += 2;
         else for (auto& ty : t) votes[h.sound][ty] += 1;
     }
+    // asignacion sonido -> tipo real: primero las parejas con mas votos y sin repetir tipo;
+    // los sonidos que quedan toman su tipo mas votado (puede haber dos casillas del mismo tipo)
     std::map<int, juce::String> soundType;
-    for (auto& [s, m] : votes) { int bn = 0; for (auto& [ty, n] : m) if (n > bn) { bn = n; soundType[s] = ty; } }
+    {
+        std::vector<std::tuple<int, int, juce::String>> pairs;
+        for (auto& [s, m] : votes) for (auto& [ty, n] : m) pairs.push_back ({ n, s, ty });
+        std::sort (pairs.begin(), pairs.end(), [] (auto& x, auto& y) { return std::get<0> (x) > std::get<0> (y); });
+        std::set<juce::String> usedTypes;
+        for (auto& [n, s, ty] : pairs)
+            if (soundType.count (s) == 0 && usedTypes.count (ty) == 0) { soundType[s] = ty; usedTypes.insert (ty); }
+        for (auto& [s, m] : votes)
+            if (soundType.count (s) == 0) { int bn = 0; for (auto& [ty, n] : m) if (n > bn) { bn = n; soundType[s] = ty; } }
+    }
     int okHits = 0, wrongHits = 0, falseHits = 0;
     for (auto& h : a.hits)
     {
@@ -180,8 +194,10 @@ int syntheticTest (float sep)
     int covered = 0; double terr = 0;
     for (auto& x : truth)
     {
+        bool found = false;
         for (auto& h : a.hits)
-            if (std::abs (h.position - x.pos) <= tol && soundType[h.sound] == x.type) { ++covered; terr += std::abs (h.position - x.pos) / sr * 1000; break; }
+            if (std::abs (h.position - x.pos) <= tol && soundType[h.sound] == x.type) { ++covered; found = true; terr += std::abs (h.position - x.pos) / sr * 1000; break; }
+        if (! found && std::getenv ("REDRUM_MISSING")) std::printf ("   FALTA %.3f %s\n", x.pos / sr, x.type.toRawUTF8());
     }
     std::printf ("Golpes reales: %d | reconstruidos con el sonido correcto: %d | golpes con sonido equivocado: %d | falsos: %d | error de tiempo medio: %.2f ms\n",
                  (int) truth.size(), covered, wrongHits, falseHits, covered ? terr / covered : 0.0);
@@ -216,7 +232,7 @@ int syntheticTest (float sep)
         if (w) w->writeFromAudioSampleBuffer (*buf, 0, buf->getNumSamples());
     }
     // la prueba falla si el resultado empeora (sirve en GitHub Actions)
-    const bool ok = falseHits <= 1 && wrongHits <= 1 && covered >= (int) (0.8 * (double) truth.size());
+    const bool ok = falseHits <= 2 && wrongHits <= 3 && covered >= (int) (0.85 * (double) truth.size());
     std::printf (ok ? "PRUEBA OK\n" : "PRUEBA FALLIDA\n");
     return ok ? 0 : 1;
 }

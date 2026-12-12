@@ -16,6 +16,9 @@ struct Stems
     std::vector<std::vector<float>> activation;    // por stem de percusion (0..3): fuerza del golpe en cada cuadro
     int hop = 512;                                 // muestras por cuadro de 'activation'
     int fftSize = 2048;
+    // espectrograma de la parte percusiva agrupado en bandas (para reconocer por repeticion)
+    std::vector<float> percBands;                  // frames * numBands, energia lineal
+    int numBands = 0, numFrames = 0;
     bool valid() const { return audio.size() == numStems; }
 };
 

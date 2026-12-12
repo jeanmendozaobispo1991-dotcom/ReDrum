@@ -33,6 +33,40 @@ private:
     double lastPlayPos = -1;
 };
 
+// Vista tipo Melodyne: una fila por sonido y un bloque por golpe (tamano = fuerza).
+// Arrastrar un bloque a otra fila lo cambia de sonido; de lado, lo mueve en el tiempo.
+// Doble clic en un espacio vacio agrega un golpe; clic derecho o Supr lo borra.
+class LanesView : public juce::Component, private juce::Timer
+{
+public:
+    explicit LanesView (ReDrumProcessor& p);
+    void refresh() { repaint(); }
+    int preferredHeight() const;
+    void paint (juce::Graphics&) override;
+    void mouseMove (const juce::MouseEvent&) override;
+    void mouseExit (const juce::MouseEvent&) override { hovered = -1; repaint(); }
+    void mouseDown (const juce::MouseEvent&) override;
+    void mouseDrag (const juce::MouseEvent&) override;
+    void mouseUp (const juce::MouseEvent&) override;
+    void mouseDoubleClick (const juce::MouseEvent&) override;
+    bool keyPressed (const juce::KeyPress&) override;
+
+private:
+    void timerCallback() override;
+    juce::Rectangle<float> grid() const;
+    float rowHeight() const;
+    juce::Rectangle<float> blobRect (int hit) const;
+    int hitAt (juce::Point<float> p) const;
+    int rowAt (float y) const;
+    juce::int64 positionAt (float x) const;
+
+    ReDrumProcessor& proc;
+    int hovered = -1, selected = -1, dragging = -1;
+    juce::Point<float> dragOffset, dragNow;
+    bool dragMoved = false;
+    double lastPlayPos = -1;
+};
+
 // Una casilla: un sonido detectado y el sample que lo reemplaza.
 class SlotRow : public juce::Component, public juce::FileDragAndDropTarget
 {
@@ -107,12 +141,13 @@ private:
     juce::TextButton loadLoopButton, analyseButton;
     juce::Label loopName, status, sensLabel, sepLabel;
     juce::Slider sensitivity, separation;
-    juce::ToggleButton splitToggle, stemsToggle;
+    juce::ToggleButton splitToggle, stemsToggle, refitToggle;
     juce::Label stemsLabel;
     juce::TextButton stemButtons[redrum::numStems];
     juce::TextButton exportStemsButton;
 
     ui::WaveformView waveform;
+    ui::LanesView lanes;
     juce::Label hint;
 
     juce::Viewport slotViewport;

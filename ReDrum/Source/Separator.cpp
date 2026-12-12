@@ -151,6 +151,28 @@ Stems separate (const juce::AudioBuffer<float>& mono, double sr, bool removeHarm
             V[(size_t) n * (size_t) F + (size_t) f] = mag[i] * percMask[i] + 1e-9f;
         }
 
+    // espectrograma percusivo en ~100 bandas logaritmicas (30 Hz - 16 kHz) para el reconocimiento por repeticion
+    {
+        std::vector<int> bandOf ((size_t) F, -1);
+        int last = -1, nb = 0;
+        for (int f = 1; f < F; ++f)
+        {
+            const double hz = f * binHz;
+            const int b = (int) std::floor (100.0 * std::log (std::max (hz, 30.0) / 30.0) / std::log (16000.0 / 30.0));
+            if (b != last) { last = b; ++nb; }
+            bandOf[(size_t) f] = nb - 1;
+        }
+        out.numBands = nb;
+        out.numFrames = N;
+        out.percBands.assign ((size_t) N * (size_t) nb, 0.0f);
+        for (int n = 0; n < N; ++n)
+            for (int f = 1; f < F; ++f)
+            {
+                const float v = V[(size_t) n * (size_t) F + (size_t) f];
+                out.percBands[(size_t) n * (size_t) nb + (size_t) bandOf[(size_t) f]] += v * v;
+            }
+    }
+
     // plantillas iniciales y zonas permitidas para que cada componente conserve su papel
     std::vector<float> W ((size_t) K * (size_t) T * (size_t) F), support ((size_t) K * (size_t) F);
     auto Widx = [&] (int k, int t, int f) { return ((size_t) k * (size_t) T + (size_t) t) * (size_t) F + (size_t) f; };

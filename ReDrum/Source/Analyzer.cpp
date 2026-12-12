@@ -858,6 +858,365 @@ static Analysis analyseCore (const juce::AudioBuffer<float>& mono, double sr, co
     return out;
 }
 
+// ---------------------------------------------------------------------------
+// Reconocimiento por repeticion (idea tipo Melodyne):
+// 1. Cada sonido se repite en el loop. Su "huella" (espectro en el tiempo, ~150 ms) se aprende
+//    de lo que tienen en comun sus repeticiones: un percentil bajo por banda y cuadro, asi lo que
+//    suena encima solo en algunas repeticiones (una conga, un hi-hat) no entra en la huella.
+// 2. Todo el loop se vuelve a explicar como suma de esas huellas (NMFD con plantillas fijas, mas
+//    dos componentes libres para lo que no es percusion). Cada sonido tiene su propia activacion:
+//    un golpe de kick con un hi-hat encima activa las dos.
+// 3. Los picos de cada activacion son los golpes definitivos.
+static void refitByRepetition (Analysis& out, const Stems& st, const juce::AudioBuffer<float>& mono, double sr,
+                               float sensitivity, const std::function<bool()>& shouldExit)
+{
+    const int S = (int) out.sounds.size();
+    const int N = st.numFrames, B = st.numBands, hop = st.hop;
+    if (S == 0 || N < 8 || B < 8 || st.percBands.size() != (size_t) N * (size_t) B) return;
+    const double hopSec = hop / sr;
+    const int T = std::max (6, (int) std::lround (0.15 / hopSec));
+    const int numFree = 2, K = S + numFree;
+
+    std::vector<float> V ((size_t) N * (size_t) B);
+    for (size_t i = 0; i < V.size(); ++i) V[i] = std::sqrt (st.percBands[i]) + 1e-9f;
+    auto frameOf = [&] (juce::int64 pos) { return juce::jlimit (0, N - 1, (int) std::lround ((double) pos / hop)); };
+
+    // ---- 1. Huellas ----
+    std::vector<float> W ((size_t) K * (size_t) T * (size_t) B, 0.0f);
+    auto Widx = [&] (int k, int t, int b) { return ((size_t) k * (size_t) T + (size_t) t) * (size_t) B + (size_t) b; };
+    std::vector<bool> known ((size_t) S, false);
+    const int near = 2; // cuadros: dos golpes "a la vez"
+
+    // aprende la huella de un sonido. Si ya se conocen otros sonidos que suenan a la vez en
+    // alguna repeticion, se restan primero (como pelar capas): asi el hi-hat que cae sobre
+    // todos los kicks no termina dentro de la huella del kick.
+    auto learn = [&] (int so)
+    {
+        struct Inst { int frame; double score; juce::int64 pos; };
+        std::vector<Inst> inst;
+        for (size_t i = 0; i < out.hits.size(); ++i)
+        {
+            if (out.hits[i].sound != so) continue;
+            const auto pos = out.hits[i].position;
+            int others = 0;
+            for (size_t j = 0; j < out.hits.size(); ++j)
+                if (j != i && out.hits[j].position > pos - (juce::int64) (0.03 * sr) && out.hits[j].position < pos + (juce::int64) T * hop
+                    && ! (known[(size_t) out.hits[j].sound] && std::abs (frameOf (out.hits[j].position) - frameOf (pos)) <= near))
+                    ++others;
+            inst.push_back ({ frameOf (pos), (others == 0 ? 2.0 : 1.0 / (1 + others)) * out.hits[i].gain, pos });
+        }
+        if (inst.empty()) return false;
+        std::sort (inst.begin(), inst.end(), [] (const Inst& x, const Inst& y) { return x.score > y.score; });
+        if (inst.size() > 8) inst.resize (8);
+
+        std::vector<std::vector<float>> patches;
+        for (auto& in : inst)
+        {
+            std::vector<float> p ((size_t) T * (size_t) B, 0.0f);
+            const int fb = std::max (0, in.frame - 2); // fondo: lo que sonaba antes
+            for (int t = 0; t < T; ++t)
+                for (int b = 0; b < B; ++b)
+                {
+                    const int n = std::min (N - 1, in.frame + t);
+                    p[(size_t) t * (size_t) B + (size_t) b] = std::max (0.0f, V[(size_t) n * (size_t) B + (size_t) b] - V[(size_t) fb * (size_t) B + (size_t) b]);
+                }
+            // restar los sonidos ya conocidos que suenan a la vez
+            for (auto& h : out.hits)
+            {
+                const int o = h.sound;
+                if (o == so || ! known[(size_t) o] || std::abs (frameOf (h.position) - in.frame) > near) continue;
+                std::vector<float> own ((size_t) B, 0.0f);
+                for (int t = 0; t < 3; ++t) for (int b = 0; b < B; ++b) own[(size_t) b] += W[Widx (o, t, b)];
+                const float ownMax = *std::max_element (own.begin(), own.end());
+                std::vector<float> ratios;
+                for (int t = 0; t < 3; ++t)
+                    for (int b = 0; b < B; ++b)
+                        if (own[(size_t) b] >= 0.3f * ownMax)
+                            ratios.push_back (p[(size_t) t * (size_t) B + (size_t) b] / (W[Widx (o, t, b)] + 1e-20f));
+                if (ratios.empty()) continue;
+                std::sort (ratios.begin(), ratios.end());
+                const float alpha = ratios[ratios.size() / 4]; // prudente: percentil 25
+                for (int t = 0; t < T; ++t)
+                    for (int b = 0; b < B; ++b)
+                    {
+                        float& v = p[(size_t) t * (size_t) B + (size_t) b];
+                        v = std::max (0.0f, v - alpha * W[Widx (o, t, b)]);
+                    }
+            }
+            double tot = 0;
+            for (int t = 0; t < 3; ++t) for (int b = 0; b < B; ++b) tot += p[(size_t) t * (size_t) B + (size_t) b];
+            if (tot <= 0) continue;
+            for (auto& v : p) v = (float) (v / tot);
+            patches.push_back (std::move (p));
+        }
+        if (patches.empty()) return false;
+        // lo comun entre repeticiones: percentil 35 (con 1-2 repeticiones, la mas limpia)
+        const size_t q = patches.size() <= 2 ? 0 : (size_t) std::floor (0.35 * (double) (patches.size() - 1));
+        std::vector<float> col (patches.size());
+        double sum = 0;
+        for (int t = 0; t < T; ++t)
+            for (int b = 0; b < B; ++b)
+            {
+                float v;
+                if (patches.size() <= 2) v = patches[0][(size_t) t * (size_t) B + (size_t) b];
+                else
+                {
+                    for (size_t i = 0; i < patches.size(); ++i) col[i] = patches[i][(size_t) t * (size_t) B + (size_t) b];
+                    std::nth_element (col.begin(), col.begin() + (long) q, col.end());
+                    v = col[q];
+                }
+                W[Widx (so, t, b)] = v + 1e-7f;
+                sum += v + 1e-7f;
+            }
+        for (int t = 0; t < T; ++t) for (int b = 0; b < B; ++b) W[Widx (so, t, b)] = (float) (W[Widx (so, t, b)] / sum);
+        return true;
+    };
+
+    // orden: primero los sonidos que mas veces suenan solos
+    std::vector<std::pair<double, int>> isolation;
+    for (int so = 0; so < S; ++so)
+    {
+        int alone = 0, total = 0;
+        for (size_t i = 0; i < out.hits.size(); ++i)
+        {
+            if (out.hits[i].sound != so) continue;
+            ++total;
+            bool other = false;
+            for (size_t j = 0; j < out.hits.size() && ! other; ++j)
+                if (j != i && std::abs (frameOf (out.hits[j].position) - frameOf (out.hits[i].position)) <= near) other = true;
+            alone += other ? 0 : 1;
+        }
+        isolation.push_back ({ total > 0 ? (double) alone / total + 0.01 * alone : 0.0, so });
+    }
+    std::sort (isolation.begin(), isolation.end(), [] (auto& x, auto& y) { return x.first > y.first; });
+    // dos pasadas: en la segunda cada huella se recalcula restando todas las demas
+    for (int pass = 0; pass < 2; ++pass)
+        for (auto& [score, so] : isolation)
+        {
+            juce::ignoreUnused (score);
+            const bool wasKnown = known[(size_t) so];
+            known[(size_t) so] = false; // no restarse a si mismo
+            known[(size_t) so] = learn (so) || wasKnown;
+        }
+
+    // componentes libres (bajo, acordes, ruido): una grave y una ancha
+    for (int c = 0; c < numFree; ++c)
+    {
+        double sum = 0;
+        for (int t = 0; t < T; ++t)
+            for (int b = 0; b < B; ++b)
+            {
+                const double shape = (c == 0 ? std::exp (-(double) b / (B * 0.2)) : 1.0) + 0.01;
+                W[Widx (S + c, t, b)] = (float) shape;
+                sum += shape;
+            }
+        for (int t = 0; t < T; ++t) for (int b = 0; b < B; ++b) W[Widx (S + c, t, b)] = (float) (W[Widx (S + c, t, b)] / sum);
+    }
+    if (shouldExit && shouldExit()) return;
+
+    // ---- 2. NMFD con huellas fijas ----
+    double meanV = 0;
+    for (float v : V) meanV += v;
+    meanV /= (double) V.size();
+    std::vector<float> H ((size_t) K * (size_t) N, (float) (meanV * B / K));
+    std::vector<float> L ((size_t) N * (size_t) B), R ((size_t) N * (size_t) B);
+    auto approximate = [&]
+    {
+        std::fill (L.begin(), L.end(), 1e-12f);
+        for (int k = 0; k < K; ++k)
+            for (int t = 0; t < T; ++t)
+            {
+                const float* w = &W[Widx (k, t, 0)];
+                for (int n = 0; n + t < N; ++n)
+                {
+                    const float h = H[(size_t) k * (size_t) N + (size_t) n];
+                    if (h <= 1e-12f) continue;
+                    float* l = &L[(size_t) (n + t) * (size_t) B];
+                    for (int b = 0; b < B; ++b) l[b] += w[b] * h;
+                }
+            }
+    };
+    for (int it = 0; it < 60; ++it)
+    {
+        if ((it & 7) == 0 && shouldExit && shouldExit()) return;
+        approximate();
+        for (size_t i = 0; i < R.size(); ++i) R[i] = V[i] / L[i];
+        for (int k = 0; k < K; ++k)
+        {
+            double wsum = 0;
+            for (int t = 0; t < T; ++t) for (int b = 0; b < B; ++b) wsum += W[Widx (k, t, b)];
+            for (int n = 0; n < N; ++n)
+            {
+                double num = 0;
+                for (int t = 0; t < T && n + t < N; ++t)
+                {
+                    const float* w = &W[Widx (k, t, 0)];
+                    const float* r = &R[(size_t) (n + t) * (size_t) B];
+                    float acc = 0;
+                    for (int b = 0; b < B; ++b) acc += w[b] * r[b];
+                    num += acc;
+                }
+                H[(size_t) k * (size_t) N + (size_t) n] *= (float) (num / (wsum + 1e-20));
+            }
+        }
+        // las componentes libres se adaptan a lo que no es ningun sonido conocido
+        if (it >= 5 && it % 2 == 1)
+        {
+            approximate();
+            for (size_t i = 0; i < R.size(); ++i) R[i] = V[i] / L[i];
+            for (int k = S; k < K; ++k)
+            {
+                double total = 0;
+                for (int t = 0; t < T; ++t)
+                {
+                    double hs = 0;
+                    for (int n = 0; n + t < N; ++n) hs += H[(size_t) k * (size_t) N + (size_t) n];
+                    for (int b = 0; b < B; ++b)
+                    {
+                        double num = 0;
+                        for (int n = 0; n + t < N; ++n) num += R[(size_t) (n + t) * (size_t) B + (size_t) b] * H[(size_t) k * (size_t) N + (size_t) n];
+                        float& w = W[Widx (k, t, b)];
+                        w = (float) (w * num / (hs + 1e-20)) + 1e-12f;
+                        total += w;
+                    }
+                }
+                for (int t = 0; t < T; ++t) for (int b = 0; b < B; ++b) W[Widx (k, t, b)] = (float) (W[Widx (k, t, b)] / total);
+            }
+        }
+    }
+    approximate();
+
+    // ---- 3. Golpes = picos de cada activacion ----
+    const int peakHalf = std::max (1, (int) std::lround (0.03 / hopSec));
+    const int snap = std::max (1, (int) std::lround (0.015 / hopSec));
+    const int rise = std::max (2, (int) std::lround (0.035 / hopSec));
+    std::vector<Hit> hits;
+    std::vector<float> share; // cuanto explica cada golpe nuevo (para resolver conflictos)
+    for (int so = 0; so < S; ++so)
+    {
+        const float* act = &H[(size_t) so * (size_t) N];
+        // activacion tipica de este sonido en sus golpes originales
+        std::vector<float> typical;
+        for (auto& h : out.hits)
+            if (h.sound == so)
+            {
+                const int f = frameOf (h.position);
+                float m = 0;
+                for (int j = std::max (0, f - snap); j <= std::min (N - 1, f + snap); ++j) m = std::max (m, act[j]);
+                typical.push_back (m);
+            }
+        if (typical.empty()) continue;
+        const float ref = median (typical);
+        const float thr = juce::jmap (juce::jlimit (0.0f, 1.0f, sensitivity), 0.45f, 0.15f) * ref;
+        // bandas propias de este sonido
+        std::vector<float> own ((size_t) B, 0.0f);
+        for (int t = 0; t < std::min (T, 4); ++t) for (int b = 0; b < B; ++b) own[(size_t) b] += W[Widx (so, t, b)];
+        const float ownMax = *std::max_element (own.begin(), own.end());
+
+        for (int n = 0; n < N; ++n)
+        {
+            const float v = act[n];
+#ifdef REDRUM_DEBUG
+            if (std::getenv ("REDRUM_ACTDBG") && out.sounds[(size_t) so].category == std::getenv ("REDRUM_ACTDBG") && v > 0.05f * ref
+                && (n == 0 || act[n - 1] <= v) && (n == N - 1 || act[n + 1] < v))
+                std::printf ("  act %s %.3f s %.2f (umbral %.2f)\n", out.sounds[(size_t) so].label.toRawUTF8(), n * hopSec, v, thr);
+#endif
+            if (v < thr) continue;
+            bool isPeak = true;
+            for (int j = std::max (0, n - peakHalf); j <= std::min (N - 1, n + peakHalf) && isPeak; ++j)
+                if (act[j] > v || (act[j] == v && j < n)) isPeak = false;
+            if (! isPeak) continue;
+            // un golpe sube de golpe: la activacion de antes debe ser mucho menor (una cola o un
+            // ruido sostenido sube despacio y no cuenta)
+            float before = 0;
+            for (int j = std::max (0, n - 2 * rise); j <= n - rise; ++j) before = std::max (before, act[j]);
+            if (n >= rise && v < 2.5f * before) continue;
+            // este sonido debe explicar una parte real de la energia de sus bandas en ese momento
+            double mine = 0, total = 0;
+            for (int t = 0; t < 3 && n + t < N; ++t)
+                for (int b = 0; b < B; ++b)
+                {
+                    if (own[(size_t) b] < 0.2f * ownMax) continue;
+                    mine += W[Widx (so, t, b)] * v;
+                    total += L[(size_t) (n + t) * (size_t) B + (size_t) b];
+                }
+            DBG_C ("refit %s %.3f s act %.2f (ref %.2f) parte %.2f\n", out.sounds[(size_t) so].label.toRawUTF8(), n * hopSec, v, ref, total > 0 ? mine / total : 0.0);
+            if (total <= 0 || mine / total < 0.04) continue;
+
+            // posicion precisa: la de un golpe ya detectado cerca, o se busca el ataque
+            juce::int64 pos = -1, bestD = (juce::int64) snap * hop + 1;
+            for (auto& h : out.hits)
+            {
+                const auto d = std::abs (h.position - (juce::int64) n * hop);
+                if (d < bestD) { bestD = d; pos = h.position; }
+            }
+            // solo en instantes donde los stems vieron un ataque: el reconocimiento por repeticion
+            // decide QUE sonidos hay en cada golpe, no inventa golpes en lugares nuevos
+            // (en las pruebas, crear golpes nuevos agregaba mas falsos que aciertos)
+            if (pos < 0) continue;
+            Hit h;
+            h.position = pos;
+            h.sound = so;
+            h.level = v;
+            hits.push_back (h);
+            share.push_back ((float) (mine / total));
+        }
+    }
+    if (hits.empty()) return;
+
+    // dos sonidos del mismo stem en el mismo instante (p.ej. hi-hat cerrado y abierto que
+    // empiezan igual): se queda el que mejor explica ese momento
+    {
+        std::vector<bool> drop (hits.size(), false);
+        for (size_t i = 0; i < hits.size(); ++i)
+            for (size_t j = i + 1; j < hits.size(); ++j)
+            {
+                if (drop[i] || drop[j] || std::abs (hits[i].position - hits[j].position) > (juce::int64) snap * hop) continue;
+                if (out.sounds[(size_t) hits[i].sound].stem != out.sounds[(size_t) hits[j].sound].stem) continue;
+                // prioridad: el sonido que el analisis por stems ya habia puesto ahi
+                auto hadIt = [&] (const Hit& x)
+                {
+                    for (auto& h : out.hits)
+                        if (h.sound == x.sound && std::abs (h.position - x.position) <= (juce::int64) snap * hop) return true;
+                    return false;
+                };
+                const bool hi = hadIt (hits[i]), hj = hadIt (hits[j]);
+                if (hi != hj) { (hi ? drop[j] : drop[i]) = true; continue; }
+                if (share[i] >= share[j]) drop[j] = true; else drop[i] = true;
+            }
+        std::vector<Hit> kept;
+        for (size_t i = 0; i < hits.size(); ++i) if (! drop[i]) kept.push_back (hits[i]);
+        hits = std::move (kept);
+    }
+
+    // ningun golpe que encontraron los stems se pierde sin reemplazo: si en ese instante el
+    // reconocimiento por repeticion no puso ningun golpe, se conserva el original
+    for (auto& h : out.hits)
+    {
+        bool covered = false;
+        for (auto& g : hits) if (std::abs (g.position - h.position) <= (juce::int64) snap * hop) { covered = true; break; }
+        if (! covered) { Hit k = h; k.level = -1.0f; hits.push_back (k); }
+    }
+    std::vector<float> maxLevel ((size_t) S, 1e-20f);
+    for (auto& h : hits) maxLevel[(size_t) h.sound] = std::max (maxLevel[(size_t) h.sound], h.level);
+    for (auto& h : hits)
+        if (h.level >= 0) h.gain = juce::jlimit (0.05f, 1.0f, h.level / maxLevel[(size_t) h.sound]); // los conservados mantienen su fuerza
+    std::stable_sort (hits.begin(), hits.end(), [] (const Hit& a, const Hit& b) { return a.position < b.position; });
+    out.hits = std::move (hits);
+
+    // sonidos que se quedaron sin golpes desaparecen
+    std::vector<int> cnt ((size_t) S, 0), remap ((size_t) S, -1);
+    for (auto& h : out.hits) cnt[(size_t) h.sound]++;
+    std::vector<Sound> kept;
+    for (int so = 0; so < S; ++so) if (cnt[(size_t) so] > 0) { remap[(size_t) so] = (int) kept.size(); kept.push_back (out.sounds[(size_t) so]); }
+    out.sounds = std::move (kept);
+    for (auto& h : out.hits) h.sound = remap[(size_t) h.sound];
+    std::map<juce::String, int> seen, total;
+    for (auto& so : out.sounds) total[so.category]++;
+    for (auto& so : out.sounds)
+        so.label = total[so.category] > 1 ? so.category + " " + juce::String (++seen[so.category]) : so.category;
+}
+
 Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const AnalysisSettings& settings,
                   std::function<bool()> shouldExit)
 {
@@ -1003,7 +1362,11 @@ Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const Analysi
             so.label = total[so.category] > 1 ? so.category + " " + juce::String (++seen[so.category]) : so.category;
     }
 
+    if (settings.refitByRepetition)
+        refitByRepetition (out, st, mono, sr, settings.sensitivity, shouldExit);
+
     // golpes que suenan a la vez en distintos stems
+    out.combinedHits = 0;
     for (size_t i = 0; i < out.hits.size(); ++i)
         if ((i > 0 && out.hits[i].position - out.hits[i - 1].position <= tol)
             || (i + 1 < out.hits.size() && out.hits[i + 1].position - out.hits[i].position <= tol))

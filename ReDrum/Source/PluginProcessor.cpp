@@ -268,6 +268,20 @@ void ReDrumProcessor::removeHit (int hit)
     rerender();
 }
 
+void ReDrumProcessor::moveHit (int hit, juce::int64 newPosition, int newSound)
+{
+    if (hit < 0 || hit >= (int) analysis.hits.size() || newSound < 0 || newSound >= (int) analysis.sounds.size()) return;
+    auto h = analysis.hits[(size_t) hit];
+    analysis.hits.erase (analysis.hits.begin() + hit);
+    h.position = juce::jlimit<juce::int64> (0, std::max<juce::int64> (0, analysis.length - 1), newPosition);
+    h.sound = newSound;
+    auto it = std::upper_bound (analysis.hits.begin(), analysis.hits.end(), h,
+                                [] (const redrum::Hit& a, const redrum::Hit& b) { return a.position < b.position; });
+    analysis.hits.insert (it, h);
+    redrum::updateCounts (analysis);
+    rerender();
+}
+
 void ReDrumProcessor::addHit (juce::int64 position, int sound)
 {
     if (sound < 0 || sound >= (int) analysis.sounds.size()) return;
@@ -499,6 +513,7 @@ void ReDrumProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("separation", settings.separation, nullptr);
     state.setProperty ("split", settings.splitSimultaneous, nullptr);
     state.setProperty ("stems", settings.separateStems, nullptr);
+    state.setProperty ("refit", settings.refitByRepetition, nullptr);
     state.setProperty ("dynamics", useDynamics, nullptr);
     state.setProperty ("wrap", wrapTails, nullptr);
 
@@ -535,6 +550,7 @@ void ReDrumProcessor::setStateInformation (const void* data, int sizeInBytes)
     settings.separation = (float) state.getProperty ("separation", 0.4f);
     settings.splitSimultaneous = (bool) state.getProperty ("split", true);
     settings.separateStems = (bool) state.getProperty ("stems", true);
+    settings.refitByRepetition = (bool) state.getProperty ("refit", true);
     useDynamics = (bool) state.getProperty ("dynamics", true);
     wrapTails = (bool) state.getProperty ("wrap", true);
 

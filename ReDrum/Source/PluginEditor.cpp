@@ -223,6 +223,253 @@ void WaveformView::mouseDown (const juce::MouseEvent& e)
 }
 
 // ---------------------------------------------------------------------------
+LanesView::LanesView (ReDrumProcessor& p) : proc (p)
+{
+    setWantsKeyboardFocus (true);
+    startTimerHz (30);
+}
+
+int LanesView::preferredHeight() const
+{
+    const int rows = std::max (1, (int) proc.slots.size());
+    return juce::jlimit (60, 230, rows * 24 + 8);
+}
+
+juce::Rectangle<float> LanesView::grid() const
+{
+    return getLocalBounds().toFloat().withTrimmedLeft (110.0f).reduced (0, 4);
+}
+
+float LanesView::rowHeight() const
+{
+    return grid().getHeight() / (float) std::max<size_t> (1, proc.slots.size());
+}
+
+int LanesView::rowAt (float y) const
+{
+    const int n = (int) proc.slots.size();
+    return n == 0 ? -1 : juce::jlimit (0, n - 1, (int) ((y - grid().getY()) / rowHeight()));
+}
+
+juce::int64 LanesView::positionAt (float x) const
+{
+    const auto g = grid();
+    const auto& a = proc.getAnalysis();
+    return (juce::int64) (juce::jlimit (0.0f, 1.0f, (x - g.getX()) / g.getWidth()) * (double) a.length);
+}
+
+juce::Rectangle<float> LanesView::blobRect (int i) const
+{
+    const auto& a = proc.getAnalysis();
+    const auto& h = a.hits[(size_t) i];
+    const auto g = grid();
+    const float rh = rowHeight();
+    const double len = (double) std::max<juce::int64> (1, a.length);
+    // ancho: hasta el siguiente golpe del mismo sonido (max ~150 ms), minimo 5 px
+    juce::int64 next = a.length;
+    for (size_t j = (size_t) i + 1; j < a.hits.size(); ++j)
+        if (a.hits[j].sound == h.sound) { next = a.hits[j].position; break; }
+    const double dur = std::min ((double) (next - h.position), 0.15 * a.sampleRate);
+    const float x = g.getX() + (float) (h.position / len) * g.getWidth();
+    const float w = std::max (5.0f, (float) (dur / len) * g.getWidth() - 2.0f);
+    const float hh = rh * (0.35f + 0.55f * h.gain);
+    const float cy = g.getY() + rh * ((float) h.sound + 0.5f);
+    return { x, cy - hh * 0.5f, w, hh };
+}
+
+int LanesView::hitAt (juce::Point<float> p) const
+{
+    const auto& a = proc.getAnalysis();
+    for (int i = (int) a.hits.size() - 1; i >= 0; --i)
+        if (blobRect (i).expanded (2.0f).contains (p)) return i;
+    return -1;
+}
+
+void LanesView::paint (juce::Graphics& g)
+{
+    const auto& a = proc.getAnalysis();
+    const auto gr = grid();
+    g.setColour (panel);
+    g.fillRoundedRectangle (getLocalBounds().toFloat(), 6.0f);
+    if (proc.slots.empty() || a.length <= 0)
+    {
+        g.setColour (dimText);
+        g.setFont (juce::FontOptions (13.0f));
+        g.drawText (tr ("Aquí aparecerá una fila por cada sonido detectado, con un bloque en cada golpe"),
+                    getLocalBounds(), juce::Justification::centred);
+        return;
+    }
+
+    const float rh = rowHeight();
+    g.setFont (juce::FontOptions (juce::jlimit (10.0f, 13.0f, rh * 0.55f)));
+    for (int r = 0; r < (int) proc.slots.size(); ++r)
+    {
+        const float y = gr.getY() + rh * (float) r;
+        if (r % 2 == 1) { g.setColour (panel2.withAlpha (0.45f)); g.fillRect (gr.getX(), y, gr.getWidth(), rh); }
+        g.setColour (slotColour (r));
+        g.fillRoundedRectangle (6.0f, y + rh * 0.2f, 4.0f, rh * 0.6f, 2.0f);
+        g.setColour (textCol);
+        g.drawText (proc.slots[(size_t) r].label, juce::Rectangle<float> (14.0f, y, 94.0f, rh), juce::Justification::centredLeft, true);
+    }
+
+    // golpes simultaneos: una linea fina une los bloques que suenan a la vez
+    for (size_t i = 0; i + 1 < a.hits.size(); ++i)
+        if (a.hits[i + 1].position - a.hits[i].position <= (juce::int64) (0.008 * a.sampleRate))
+        {
+            const auto r1 = blobRect ((int) i), r2 = blobRect ((int) i + 1);
+            g.setColour (juce::Colours::white.withAlpha (0.18f));
+            g.drawLine (r1.getX() + 1, r1.getCentreY(), r2.getX() + 1, r2.getCentreY(), 1.0f);
+        }
+
+    for (int i = 0; i < (int) a.hits.size(); ++i)
+    {
+        if (i == dragging && dragMoved) continue;
+        auto r = blobRect (i);
+        const auto c = slotColour (a.hits[(size_t) i].sound);
+        g.setColour (c.withAlpha (0.35f + 0.55f * a.hits[(size_t) i].gain));
+        g.fillRoundedRectangle (r, std::min (4.0f, r.getHeight() * 0.4f));
+        if (i == hovered || i == selected)
+        {
+            g.setColour (juce::Colours::white);
+            g.drawRoundedRectangle (r, std::min (4.0f, r.getHeight() * 0.4f), i == selected ? 1.8f : 1.0f);
+        }
+    }
+
+    // bloque que se esta arrastrando
+    if (dragging >= 0 && dragMoved && dragging < (int) a.hits.size())
+    {
+        const int row = rowAt (dragNow.y);
+        auto r = blobRect (dragging);
+        const float x = juce::jlimit (gr.getX(), gr.getRight() - 2.0f, dragNow.x - dragOffset.x);
+        r = r.withX (x).withCentre ({ x + r.getWidth() * 0.5f, gr.getY() + rh * ((float) row + 0.5f) });
+        g.setColour (slotColour (row).withAlpha (0.9f));
+        g.fillRoundedRectangle (r, 3.0f);
+        g.setColour (juce::Colours::white);
+        g.drawRoundedRectangle (r, 3.0f, 1.5f);
+    }
+
+    if (hovered >= 0 && hovered < (int) a.hits.size() && dragging < 0)
+    {
+        const auto& h = a.hits[(size_t) hovered];
+        const auto r = blobRect (hovered);
+        juce::String txt = proc.slots[(size_t) h.sound].label + "  " + juce::String ((double) h.position / a.sampleRate, 3) + " s  "
+                           + tr ("fuerza ") + juce::String (juce::roundToInt (h.gain * 100)) + "%";
+        auto box = juce::Rectangle<float> (0, 0, 220, 18).withPosition (juce::jlimit (gr.getX(), gr.getRight() - 220, r.getRight() + 6),
+                                                                       juce::jlimit (0.0f, (float) getHeight() - 18.0f, r.getY() - 2));
+        g.setColour (juce::Colours::black.withAlpha (0.85f));
+        g.fillRoundedRectangle (box, 4);
+        g.setColour (textCol);
+        g.setFont (juce::FontOptions (12.0f));
+        g.drawText (txt, box.reduced (6, 0), juce::Justification::centredLeft);
+    }
+
+    const double len = (double) a.length / a.sampleRate;
+    if (len > 0 && lastPlayPos >= 0)
+    {
+        const float x = gr.getX() + (float) (lastPlayPos / len) * gr.getWidth();
+        g.setColour (juce::Colours::white.withAlpha (0.8f));
+        g.drawVerticalLine ((int) x, gr.getY(), gr.getBottom());
+    }
+}
+
+void LanesView::timerCallback()
+{
+    const double pos = proc.isPlaying() || proc.getPlayPositionSeconds() > 0 ? proc.getPlayPositionSeconds() : -1;
+    if (std::abs (pos - lastPlayPos) > 1e-4) { lastPlayPos = pos; repaint(); }
+}
+
+void LanesView::mouseMove (const juce::MouseEvent& e)
+{
+    const int h = hitAt (e.position);
+    if (h != hovered) { hovered = h; repaint(); }
+}
+
+void LanesView::mouseDown (const juce::MouseEvent& e)
+{
+    grabKeyboardFocus();
+    const auto& a = proc.getAnalysis();
+    const int h = hitAt (e.position);
+    selected = h;
+    dragging = -1;
+    dragMoved = false;
+    if (h < 0) { repaint(); return; }
+
+    if (e.mods.isPopupMenu())
+    {
+        juce::PopupMenu menu, change;
+        const auto& hit = a.hits[(size_t) h];
+        menu.addSectionHeader (proc.slots[(size_t) hit.sound].label + "  " + juce::String ((double) hit.position / a.sampleRate, 3) + " s");
+        for (int s = 0; s < (int) proc.slots.size(); ++s) change.addItem (100 + s, proc.slots[(size_t) s].label, true, s == hit.sound);
+        menu.addSubMenu ("Cambiar a", change);
+        menu.addItem (1, "Eliminar golpe");
+        menu.addItem (2, tr ("Escuchar este sonido"));
+        juce::Component::SafePointer<LanesView> safe (this);
+        menu.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea ({ e.getScreenX(), e.getScreenY(), 1, 1 }),
+                            [safe, h, &p = proc, sound = hit.sound] (int r)
+                            {
+                                if (safe == nullptr) return;
+                                if (r == 1) { p.removeHit (h); safe->selected = -1; }
+                                else if (r == 2) { if (p.slots[(size_t) sound].hasSample()) p.auditionSample (sound); else p.auditionOriginal (sound); }
+                                else if (r >= 100) p.setHitSound (h, r - 100);
+                            });
+        return;
+    }
+    dragging = h;
+    dragOffset = e.position - blobRect (h).getPosition();
+    dragNow = e.position;
+    repaint();
+}
+
+void LanesView::mouseDrag (const juce::MouseEvent& e)
+{
+    if (dragging < 0) return;
+    dragNow = e.position;
+    if (e.getDistanceFromDragStart() > 3) dragMoved = true;
+    repaint();
+}
+
+void LanesView::mouseUp (const juce::MouseEvent& e)
+{
+    if (dragging < 0) return;
+    const int h = dragging;
+    dragging = -1;
+    const auto& a = proc.getAnalysis();
+    if (! dragMoved)
+    {
+        // clic simple: escuchar ese sonido (tu sample si ya lo cargaste, si no el original)
+        const int sound = a.hits[(size_t) h].sound;
+        if (proc.slots[(size_t) sound].hasSample()) proc.auditionSample (sound); else proc.auditionOriginal (sound);
+        repaint();
+        return;
+    }
+    const int row = rowAt (e.position.y);
+    const float x = e.position.x - dragOffset.x;
+    auto newPos = positionAt (x);
+    // si casi no se movio de lado, conserva la posicion exacta
+    if (std::abs (e.position.x - e.mouseDownPosition.x) < 4.0f) newPos = a.hits[(size_t) h].position;
+    selected = -1;
+    proc.moveHit (h, newPos, row);
+}
+
+void LanesView::mouseDoubleClick (const juce::MouseEvent& e)
+{
+    if (hitAt (e.position) >= 0 || ! grid().contains (e.position) || proc.slots.empty()) return;
+    proc.addHit (positionAt (e.position.x), rowAt (e.position.y));
+}
+
+bool LanesView::keyPressed (const juce::KeyPress& k)
+{
+    if ((k == juce::KeyPress::deleteKey || k == juce::KeyPress::backspaceKey) && selected >= 0
+        && selected < (int) proc.getAnalysis().hits.size())
+    {
+        proc.removeHit (selected);
+        selected = -1;
+        return true;
+    }
+    return false;
+}
+
+// ---------------------------------------------------------------------------
 SlotRow::SlotRow (ReDrumProcessor& p, int i, std::function<void (const juce::String&)> onMessage)
     : proc (p), index (i), message (std::move (onMessage))
 {
@@ -361,7 +608,7 @@ void DragOutButton::mouseDrag (const juce::MouseEvent& e)
 
 // ===========================================================================
 ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
-    : AudioProcessorEditor (&p), proc (p), waveform (p),
+    : AudioProcessorEditor (&p), proc (p), waveform (p), lanes (p),
       dragWav (tr ("Arrastrar WAV"), [this] { return proc.writeTempWav(); }),
       dragMidi (tr ("Arrastrar MIDI"), [this] { return proc.writeTempMidi (currentBpm()); })
 {
@@ -417,10 +664,21 @@ ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
     {
         proc.settings.separateStems = stemsToggle.getToggleState();
         splitToggle.setEnabled (! proc.settings.separateStems);
+        splitToggle.setVisible (! proc.settings.separateStems);
+        refitToggle.setVisible (proc.settings.separateStems);
         proc.startAnalysis();
     };
     addAndMakeVisible (stemsToggle);
+
+    refitToggle.setButtonText (tr ("Por repetición"));
+    refitToggle.setTooltip (tr ("Aprende cómo suena cada sonido a partir de sus repeticiones y reconoce cada golpe con esa huella. "
+                                "Detecta cuando un golpe trae otro sonido encima (por ejemplo un hi-hat sobre el kick)."));
+    refitToggle.setToggleState (proc.settings.refitByRepetition, juce::dontSendNotification);
+    refitToggle.onClick = [this] { proc.settings.refitByRepetition = refitToggle.getToggleState(); proc.startAnalysis(); };
+    addChildComponent (refitToggle);
     splitToggle.setEnabled (! proc.settings.separateStems);
+    refitToggle.setVisible (proc.settings.separateStems);
+    splitToggle.setVisible (! proc.settings.separateStems);
 
     stemsLabel.setText (tr ("Oír stems:"), juce::dontSendNotification);
     stemsLabel.setColour (juce::Label::textColourId, dimText);
@@ -458,7 +716,8 @@ ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
     addAndMakeVisible (status);
 
     addAndMakeVisible (waveform);
-    hint.setText (tr ("Clic en un punto de color: cambiar o borrar ese golpe.  Clic en un espacio vacío: agregar un golpe."),
+    addAndMakeVisible (lanes);
+    hint.setText (tr ("Bloques: clic = escuchar, arrastrar = cambiar de sonido o de lugar, doble clic en vacío = agregar, clic derecho o Supr = borrar."),
                   juce::dontSendNotification);
     hint.setFont (juce::FontOptions (12.0f));
     hint.setColour (juce::Label::textColourId, dimText);
@@ -558,8 +817,8 @@ ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
 
     proc.addChangeListener (this);
     setResizable (true, true);
-    setResizeLimits (900, 600, 1800, 1400);
-    setSize (1040, 720);
+    setResizeLimits (900, 680, 1800, 1400);
+    setSize (1040, 860);
     refreshAll();
     startTimerHz (8);
 }
@@ -643,6 +902,8 @@ void ReDrumEditor::refreshAll()
     updateMonitorButtons();
     updateStemButtons();
     waveform.refresh();
+    lanes.refresh();
+    if (lanes.getHeight() != lanes.preferredHeight() && getHeight() > 0) resized();
 }
 
 void ReDrumEditor::updateStemButtons()
@@ -730,6 +991,7 @@ void ReDrumEditor::resized()
     analyseButton.setBounds (row1.removeFromRight (140));
     row1.removeFromRight (10);
     splitToggle.setBounds (row1.removeFromRight (124));
+    refitToggle.setBounds (splitToggle.getBounds());
     stemsToggle.setBounds (row1.removeFromRight (124));
     row1.removeFromRight (6);
     {
@@ -778,8 +1040,10 @@ void ReDrumEditor::resized()
         dragMidi.setBounds (f2.removeFromLeft (140));
     }
 
-    const int waveH = juce::jlimit (150, 300, (int) (r.getHeight() * 0.40f));
+    const int waveH = juce::jlimit (110, 220, (int) (r.getHeight() * 0.24f));
     waveform.setBounds (r.removeFromTop (waveH));
+    r.removeFromTop (4);
+    lanes.setBounds (r.removeFromTop (lanes.preferredHeight()));
     hint.setBounds (r.removeFromTop (20));
     {
         auto sr = r.removeFromTop (30).reduced (0, 2);

@@ -50,7 +50,7 @@ int main (int argc, char** argv)
 
     {
         std::unique_ptr<juce::AudioProcessorEditor> ed (p->createEditor());
-        ed->setSize (1040, 720);
+        ed->setSize (1040, 860);
         juce::MessageManager::getInstance()->runDispatchLoopUntil (100);
         auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 1.0f);
         juce::File out (argv[2]);

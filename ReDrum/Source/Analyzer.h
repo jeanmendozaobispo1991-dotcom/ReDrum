@@ -45,6 +45,7 @@ struct AnalysisSettings
     float separation  = 0.4f;  // 0..1: mas alto = separa en mas sonidos distintos
     bool splitSimultaneous = true; // separar golpes dobles (kick + hi-hat a la vez) sin stems
     bool separateStems = true;     // separar en stems antes de analizar (recomendado)
+    bool refitByRepetition = true; // reconocer cada golpe con la huella aprendida de las repeticiones
 };
 
 // Analiza un loop (mono). Puede tardar un poco: llamar fuera del hilo de audio.

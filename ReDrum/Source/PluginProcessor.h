@@ -65,6 +65,7 @@ public:
     void setHitSound (int hit, int sound);
     void removeHit (int hit);
     void addHit (juce::int64 position, int sound);
+    void moveHit (int hit, juce::int64 newPosition, int newSound); // arrastrar un bloque
     void rerender();
 
     void auditionOriginal (int slot);

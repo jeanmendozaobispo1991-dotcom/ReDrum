@@ -25,10 +25,20 @@ Antes de reconocer los golpes, el plugin separa el loop en 5 stems. Así cada go
 - Si un loop se analiza mejor sin separar, apaga **Separar stems**; entonces se activa **Golpes dobles**, que intenta
   separar los sonidos simultáneos de otra forma.
 
-### Corregir a mano
-La IA puede equivocarse, así que puedes editar el resultado sobre la forma de onda:
-- **Clic en un punto de color**: cambiar ese golpe a otro sonido, borrarlo o escucharlo.
-- **Clic en un espacio vacío**: agregar un golpe nuevo de cualquier sonido.
+### Reconocimiento por repetición (tipo Melodyne)
+En un loop los sonidos se repiten: el mismo kick suena muchas veces, y solo cambia que a veces trae una conga o un
+hi-hat encima. Con **Por repetición** activado, el plugin aprende la "huella" de cada sonido a partir de lo que tienen
+en común sus repeticiones (primero los sonidos que aparecen solos, y luego los resta de los demás, como pelar capas).
+Después vuelve a explicar cada golpe del loop con esas huellas, así un golpe que es kick + hi-hat queda como los dos.
+
+### Vista por sonidos y corrección a mano
+Debajo de la forma de onda hay una fila por sonido y un bloque por golpe (más alto = más fuerte). Los golpes que
+suenan a la vez quedan alineados uno encima del otro.
+- **Clic en un bloque**: escuchar ese sonido.
+- **Arrastrar un bloque** a otra fila: cambiarlo de sonido. De lado: moverlo en el tiempo.
+- **Doble clic en un espacio vacío** de una fila: agregar un golpe de ese sonido.
+- **Clic derecho** o tecla **Supr**: borrar el golpe (o cambiarlo de sonido desde el menú).
+- En la forma de onda de arriba también puedes hacer clic en los puntos de color o en un espacio vacío.
 
 ### Controles
 | Control | Para qué sirve |
@@ -36,6 +46,7 @@ La IA puede equivocarse, así que puedes editar el resultado sobre la forma de o
 | Sensibilidad de golpes | Más alto detecta también los golpes suaves (ghost notes). Si aparecen golpes falsos, bájala. |
 | Separación de sonidos | Más alto separa en más sonidos distintos; más bajo junta los parecidos. Si un mismo kick sale en dos casillas, bájala. |
 | Separar stems | Separa el loop en stems antes de analizar (recomendado). |
+| Por repetición | Reconoce cada golpe con la huella aprendida de las repeticiones de cada sonido (recomendado). |
 | Golpes dobles | Solo sin stems: intenta separar sonidos simultáneos (kick + hi-hat). |
 | Original / Nuevo | Compara el loop original con el rehecho. |
 | Seguir al DAW | Cuando el DAW reproduce, el loop suena sincronizado con la línea de tiempo. |
@@ -63,6 +74,10 @@ No usa una red neuronal ni internet; todo se calcula en tu PC en uno o dos segun
    parte de 4 plantillas (kick, snare, hi-hat, percusión tonal) que se adaptan a cómo suena tu loop, y reconstruye
    cada stem con máscaras de Wiener. Los golpes se detectan en las activaciones de cada stem, y se descartan las
    fugas (un golpe débil en un stem que coincide con uno fuerte en otro stem cercano en frecuencia).
+0b. **Reconocimiento por repetición**: con los golpes que encontraron los stems, aprende una plantilla
+   tiempo-frecuencia (~150 ms) por sonido usando un percentil bajo entre sus repeticiones, restando antes los
+   sonidos ya conocidos que suenan a la vez. Luego hace NMFD con esas plantillas fijas (más 2 componentes libres para
+   bajo y ruido) sobre todo el loop, y toma los picos de cada activación como golpes de ese sonido.
 1. **Detección de golpes**: flujo espectral sobre un espectrograma en escala mel, con umbral adaptativo (sin stems). Luego ubica el inicio exacto de cada ataque (precisión menor a 1 ms).
 2. **Huella de cada golpe**: espectro en 4 tramos de tiempo (0 a 120 ms), restando lo que ya sonaba antes del golpe (colas de otros sonidos).
 3. **Agrupamiento**: agrupamiento jerárquico (aprendizaje no supervisado). Golpes parecidos se juntan y **el número de sonidos sale solo**.
