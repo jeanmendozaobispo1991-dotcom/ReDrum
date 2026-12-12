@@ -245,6 +245,17 @@ std::vector<int> cluster (const std::vector<HitFeature>& f, float threshold, int
     return label;
 }
 
+// Como se explica cada grupo: sonido puro, sonido + otro encima, o suma de dos sonidos.
+// (Fuera de la funcion: MSVC no acepta enums locales en inicializadores de structs locales.)
+enum class Kind { pure, contains, combo };
+struct Decomp
+{
+    Kind kind = Kind::pure;
+    int a = -1, b = -1;
+    double alpha = 0, beta = 0;
+    std::vector<double> residual;
+};
+
 const juce::StringArray& categoryOrder()
 {
     static const juce::StringArray order { "Kick", "808", "Snare", "Clap", "Rim / Clave",
@@ -560,8 +571,6 @@ Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const Analysi
         return r;
     };
 
-    enum class Kind { pure, contains, combo };
-    struct Decomp { Kind kind = Kind::pure; int a = -1, b = -1; double alpha = 0, beta = 0; Vec residual; };
     std::vector<Decomp> dec ((size_t) K);
     std::vector<bool> isPure ((size_t) K, true);
     if (settings.splitSimultaneous && K >= 2)
