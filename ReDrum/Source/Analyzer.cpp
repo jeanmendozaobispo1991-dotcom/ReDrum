@@ -1,0 +1,894 @@
+#include "Analyzer.h"
+#include <juce_dsp/juce_dsp.h>
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <map>
+#include <functional>
+#include <array>
+
+namespace redrum
+{
+#ifdef REDRUM_DEBUG
+ #define DBG_C(...) std::printf (__VA_ARGS__)
+#else
+ #define DBG_C(...)
+#endif
+
+namespace
+{
+constexpr int numMel = 64;
+constexpr int numSegments = 4;
+// Tramos de tiempo (ms desde el inicio del golpe) que forman la "huella" de cada golpe.
+constexpr double segmentMs[numSegments + 1] = { 0.0, 12.0, 35.0, 70.0, 120.0 };
+constexpr float segmentWeight[numSegments] = { 2.0f, 1.5f, 1.0f, 0.7f };
+constexpr int maxHits = 1500;
+
+double hzToMel (double hz) { return 2595.0 * std::log10 (1.0 + hz / 700.0); }
+double melToHz (double m)  { return 700.0 * (std::pow (10.0, m / 2595.0) - 1.0); }
+
+struct Spectrogram
+{
+    int hop = 128, fftSize = 1024, numFrames = 0;
+    std::vector<float> mel;           // numFrames * numMel (energia lineal)
+    std::vector<double> bandHz;       // frecuencia central de cada banda
+    float* frame (int n) { return mel.data() + (size_t) n * numMel; }
+    const float* frame (int n) const { return mel.data() + (size_t) n * numMel; }
+};
+
+Spectrogram computeMel (const float* x, juce::int64 len, double sr, const std::function<bool()>& exit)
+{
+    Spectrogram s;
+    const int order = sr > 60000.0 ? 11 : 10;
+    s.fftSize = 1 << order;
+    s.hop = s.fftSize / 8;
+    s.numFrames = (int) (len / s.hop) + 1;
+    s.mel.assign ((size_t) s.numFrames * numMel, 0.0f);
+
+    const int nBins = s.fftSize / 2 + 1;
+    const double fMin = 30.0, fMax = std::min (16000.0, sr * 0.5 * 0.95);
+    const double mMin = hzToMel (fMin), mMax = hzToMel (fMax);
+
+    // Banco de filtros triangulares en escala mel.
+    std::vector<std::vector<std::pair<int, float>>> filters (numMel);
+    s.bandHz.resize (numMel);
+    for (int b = 0; b < numMel; ++b)
+    {
+        const double lo = melToHz (mMin + (mMax - mMin) * b / (numMel + 1));
+        const double ce = melToHz (mMin + (mMax - mMin) * (b + 1) / (numMel + 1));
+        const double hi = melToHz (mMin + (mMax - mMin) * (b + 2) / (numMel + 1));
+        s.bandHz[(size_t) b] = ce;
+        float sum = 0;
+        for (int k = 0; k < nBins; ++k)
+        {
+            const double f = k * sr / s.fftSize;
+            double w = 0;
+            if (f > lo && f <= ce) w = (f - lo) / (ce - lo);
+            else if (f > ce && f < hi) w = (hi - f) / (hi - ce);
+            if (w > 0) { filters[(size_t) b].push_back ({ k, (float) w }); sum += (float) w; }
+        }
+        if (sum <= 0) // banda mas estrecha que un bin: usar el bin mas cercano
+            filters[(size_t) b].push_back ({ juce::jlimit (0, nBins - 1, (int) std::lround (ce * s.fftSize / sr)), 1.0f });
+    }
+
+    juce::dsp::FFT fft (order);
+    std::vector<float> window ((size_t) s.fftSize), buf ((size_t) s.fftSize * 2);
+    for (int i = 0; i < s.fftSize; ++i)
+        window[(size_t) i] = 0.5f - 0.5f * std::cos (juce::MathConstants<float>::twoPi * i / s.fftSize);
+
+    for (int n = 0; n < s.numFrames; ++n)
+    {
+        if ((n & 255) == 0 && exit && exit()) return s;
+        std::fill (buf.begin(), buf.end(), 0.0f);
+        const juce::int64 start = (juce::int64) n * s.hop - s.fftSize / 2; // ventana centrada
+        for (int i = 0; i < s.fftSize; ++i)
+        {
+            const juce::int64 idx = start + i;
+            if (idx >= 0 && idx < len) buf[(size_t) i] = x[idx] * window[(size_t) i];
+        }
+        fft.performFrequencyOnlyForwardTransform (buf.data(), true);
+        float* m = s.frame (n);
+        for (int b = 0; b < numMel; ++b)
+        {
+            float e = 0;
+            for (auto& [k, w] : filters[(size_t) b]) e += w * buf[(size_t) k] * buf[(size_t) k];
+            m[b] = e;
+        }
+    }
+    return s;
+}
+
+float median (std::vector<float> v)
+{
+    if (v.empty()) return 0;
+    auto mid = v.begin() + (long) v.size() / 2;
+    std::nth_element (v.begin(), mid, v.end());
+    return *mid;
+}
+
+juce::int64 refineOnset (const float* x, juce::int64 len, juce::int64 lo, juce::int64 hi)
+{
+    // Se mide en la senal original y en su derivada (resalta agudos): asi un hi-hat
+    // suave encima de la cola de un kick tambien se ubica bien.
+    constexpr int block = 32, step = 16, history = 8;
+    lo = std::max<juce::int64> (1, lo - history * step);
+    hi = std::min<juce::int64> (len - block, hi);
+    if (hi <= lo) return std::max<juce::int64> (0, lo);
+
+    std::vector<float> eRaw, eDiff;
+    for (juce::int64 p = lo; p <= hi; p += step)
+    {
+        float s1 = 0, s2 = 0;
+        for (int i = 0; i < block; ++i)
+        {
+            const float v = x[p + i], dv = v - x[p + i - 1];
+            s1 += v * v; s2 += dv * dv;
+        }
+        eRaw.push_back (s1 + 1e-12f); eDiff.push_back (s2 + 1e-12f);
+    }
+    auto scoreOf = [&] (const std::vector<float>& e, std::vector<float>& score)
+    {
+        const float maxE = *std::max_element (e.begin(), e.end());
+        score.assign (e.size(), 0.0f);
+        for (int b = 0; b < (int) e.size(); ++b)
+        {
+            if (e[(size_t) b] < maxE * 0.05f) continue;
+            if (b < history && lo > 1) continue; // sin historia suficiente
+            float prev = 0; int cnt = 0;
+            for (int j = std::max (0, b - history); j < b; ++j) { prev += e[(size_t) j]; ++cnt; }
+            prev = cnt > 0 ? prev / cnt : maxE * 1e-4f;
+            score[(size_t) b] = e[(size_t) b] / (prev + maxE * 1e-4f);
+        }
+    };
+    std::vector<float> sRaw, sDiff;
+    scoreOf (eRaw, sRaw); scoreOf (eDiff, sDiff);
+    int best = 0; float bestScore = 0;
+    for (int b = 0; b < (int) sRaw.size(); ++b)
+    {
+        const float s = std::max (sRaw[(size_t) b], sDiff[(size_t) b]);
+        if (s > bestScore) { bestScore = s; best = b; }
+    }
+    return lo + (juce::int64) best * step;
+}
+
+struct HitFeature
+{
+    float seg[numSegments][numMel] {};       // energia lineal media por tramo
+    float shape[numSegments][numMel] {};     // dB normalizados (forma + caida)
+    bool valid[numSegments] {};
+    float energy = 0;                        // energia del primer tramo
+};
+
+float featureDistance (const HitFeature& a, const HitFeature& b)
+{
+    double sum = 0, wsum = 0;
+    for (int s = 0; s < numSegments; ++s)
+    {
+        if (! (a.valid[s] && b.valid[s])) continue;
+        for (int k = 0; k < numMel; ++k)
+        {
+            const double d = a.shape[s][k] - b.shape[s][k];
+            sum += segmentWeight[s] * d * d;
+        }
+        wsum += segmentWeight[s] * numMel;
+    }
+    return wsum > 0 ? (float) std::sqrt (sum / wsum) : 100.0f;
+}
+
+// Agrupamiento jerarquico (enlace promedio): une golpes parecidos hasta que la
+// distancia entre grupos supera el umbral. El numero de sonidos sale solo.
+std::vector<int> cluster (const std::vector<HitFeature>& f, float threshold, int& numClusters)
+{
+    const int n = (int) f.size();
+    std::vector<int> label ((size_t) n);
+    std::iota (label.begin(), label.end(), 0);
+    if (n <= 1) { numClusters = n; return label; }
+
+    std::vector<float> d ((size_t) n * n, 0.0f);
+    for (int i = 0; i < n; ++i)
+        for (int j = i + 1; j < n; ++j)
+            d[(size_t) i * n + j] = d[(size_t) j * n + i] = featureDistance (f[(size_t) i], f[(size_t) j]);
+
+    std::vector<int> size ((size_t) n, 1);
+    std::vector<bool> alive ((size_t) n, true);
+    std::vector<int> nearest ((size_t) n, -1);
+    std::vector<float> nearestD ((size_t) n, 1e30f);
+
+    auto updateNearest = [&] (int i)
+    {
+        nearest[(size_t) i] = -1; nearestD[(size_t) i] = 1e30f;
+        for (int j = 0; j < n; ++j)
+            if (j != i && alive[(size_t) j] && d[(size_t) i * n + j] < nearestD[(size_t) i])
+            { nearestD[(size_t) i] = d[(size_t) i * n + j]; nearest[(size_t) i] = j; }
+    };
+    for (int i = 0; i < n; ++i) updateNearest (i);
+
+    std::vector<int> parent ((size_t) n);
+    std::iota (parent.begin(), parent.end(), 0);
+
+    for (int step = 0; step < n - 1; ++step)
+    {
+        int a = -1; float best = 1e30f;
+        for (int i = 0; i < n; ++i)
+            if (alive[(size_t) i] && nearestD[(size_t) i] < best) { best = nearestD[(size_t) i]; a = i; }
+        if (a < 0 || best > threshold) break;
+        const int b = nearest[(size_t) a];
+
+        // Lance-Williams para enlace promedio: el grupo b se une a a.
+        for (int k = 0; k < n; ++k)
+        {
+            if (! alive[(size_t) k] || k == a || k == b) continue;
+            const float nd = (d[(size_t) a * n + k] * size[(size_t) a] + d[(size_t) b * n + k] * size[(size_t) b])
+                             / (float) (size[(size_t) a] + size[(size_t) b]);
+            d[(size_t) a * n + k] = d[(size_t) k * n + a] = nd;
+        }
+        size[(size_t) a] += size[(size_t) b];
+        alive[(size_t) b] = false;
+        parent[(size_t) b] = a;
+
+        for (int k = 0; k < n; ++k)
+            if (alive[(size_t) k] && (k == a || nearest[(size_t) k] == a || nearest[(size_t) k] == b))
+                updateNearest (k);
+            else if (alive[(size_t) k] && d[(size_t) k * n + a] < nearestD[(size_t) k])
+            { nearestD[(size_t) k] = d[(size_t) k * n + a]; nearest[(size_t) k] = a; }
+    }
+
+    auto root = [&] (int i) { while (parent[(size_t) i] != i) i = parent[(size_t) i]; return i; };
+    std::vector<int> remap ((size_t) n, -1);
+    numClusters = 0;
+    for (int i = 0; i < n; ++i)
+    {
+        const int r = root (i);
+        if (remap[(size_t) r] < 0) remap[(size_t) r] = numClusters++;
+        label[(size_t) i] = remap[(size_t) r];
+    }
+    return label;
+}
+
+const juce::StringArray& categoryOrder()
+{
+    static const juce::StringArray order { "Kick", "808", "Snare", "Clap", "Rim / Clave",
+                                           "Hi-Hat cerrado", "Hi-Hat abierto", "Platillo",
+                                           "Tom", "Conga / Bongo", "Shaker", "Percusion" };
+    return order;
+}
+
+} // namespace
+
+juce::StringArray categoryNames() { return categoryOrder(); }
+
+int midiNoteFor (const juce::String& c)
+{
+    if (c == "Kick") return 36;
+    if (c == "808") return 35;
+    if (c == "Snare") return 38;
+    if (c == "Clap") return 39;
+    if (c == "Rim / Clave") return 37;
+    if (c == "Hi-Hat cerrado") return 42;
+    if (c == "Hi-Hat abierto") return 46;
+    if (c == "Platillo") return 49;
+    if (c == "Tom") return 45;
+    if (c == "Conga / Bongo") return 63;
+    if (c == "Shaker") return 70;
+    return 60;
+}
+
+Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const AnalysisSettings& settings,
+                  std::function<bool()> shouldExit)
+{
+    Analysis out;
+    out.sampleRate = sr;
+    out.length = mono.getNumSamples();
+    if (out.length < 256) return out;
+
+    const float* x = mono.getReadPointer (0);
+    const auto len = out.length;
+    auto spec = computeMel (x, len, sr, shouldExit);
+    if (shouldExit && shouldExit()) return out;
+
+    const int N = spec.numFrames, hop = spec.hop;
+    const double framesPerMs = sr / 1000.0 / hop;
+
+    // ---- 1. Deteccion de golpes (flujo espectral en dB) ----
+    float globalMax = 0;
+    for (float v : spec.mel) globalMax = std::max (globalMax, v);
+    if (globalMax <= 0) return out;
+    const float floorE = globalMax * 1e-8f;
+
+    std::vector<float> logMel (spec.mel.size());
+    for (size_t i = 0; i < spec.mel.size(); ++i) logMel[i] = 10.0f * std::log10 (spec.mel[i] + floorE);
+
+    std::vector<float> frameEnergy ((size_t) N, 0.0f);
+    for (int n = 0; n < N; ++n)
+        for (int b = 0; b < numMel; ++b) frameEnergy[(size_t) n] += spec.frame (n)[b];
+    const float maxFrameEnergy = *std::max_element (frameEnergy.begin(), frameEnergy.end());
+
+    constexpr int lag = 2;
+    std::vector<float> flux ((size_t) N, 0.0f);
+    std::vector<float> silenceFrame ((size_t) numMel, 10.0f * std::log10 (floorE * 2.0f));
+    for (int n = 0; n < N; ++n)
+    {
+        float f = 0;
+        const float* cur = logMel.data() + (size_t) n * numMel;
+        // antes del inicio del archivo se asume silencio: asi se detecta el golpe del tiempo 0
+        const float* prv = n >= lag ? logMel.data() + (size_t) (n - lag) * numMel : silenceFrame.data();
+        for (int b = 0; b < numMel; ++b)
+        {
+            // compara con el maximo de las bandas vecinas del cuadro anterior (menos falsos golpes)
+            float p = prv[b];
+            if (b > 0) p = std::max (p, prv[b - 1]);
+            if (b < numMel - 1) p = std::max (p, prv[b + 1]);
+            f += std::max (0.0f, cur[b] - p);
+        }
+        flux[(size_t) n] = f;
+    }
+
+    double mean = 0, sq = 0;
+    for (float f : flux) { mean += f; sq += f * f; }
+    mean /= N;
+    const double sd = std::sqrt (std::max (0.0, sq / N - mean * mean));
+    const float sens = juce::jlimit (0.0f, 1.0f, settings.sensitivity);
+    const float delta = (float) (sd * juce::jmap (sens, 2.5f, 0.25f));
+    const float silenceDb = juce::jmap (sens, -35.0f, -60.0f);
+    const int medianHalf = std::max (2, (int) std::lround (60 * framesPerMs));
+    const int peakHalf = std::max (1, (int) std::lround (8 * framesPerMs));
+    const juce::int64 minGap = (juce::int64) (0.030 * sr);
+
+    std::vector<juce::int64> onsets;
+    for (int n = 0; n < N && (int) onsets.size() < maxHits; ++n)
+    {
+        const float f = flux[(size_t) n];
+        if (f <= 0) continue;
+        bool isPeak = true;
+        for (int j = std::max (0, n - peakHalf); j <= std::min (N - 1, n + peakHalf) && isPeak; ++j)
+            if (flux[(size_t) j] > f || (flux[(size_t) j] == f && j < n)) isPeak = false;
+        if (! isPeak) continue;
+
+        std::vector<float> win;
+        for (int j = std::max (0, n - medianHalf); j <= std::min (N - 1, n + medianHalf); ++j) win.push_back (flux[(size_t) j]);
+        if (f < median (win) + delta) continue;
+
+        // descarta ruido de fondo: el cuadro despues del golpe debe tener energia suficiente
+        float after = 0;
+        for (int j = n; j <= std::min (N - 1, n + (int) std::lround (15 * framesPerMs)); ++j)
+            after = std::max (after, frameEnergy[(size_t) j]);
+        if (10.0f * std::log10 (after / maxFrameEnergy + 1e-12f) < silenceDb) continue;
+
+        const juce::int64 approx = (juce::int64) n * hop;
+        if (approx > len - (juce::int64) (0.012 * sr)) break; // golpe cortado al final del archivo
+        const juce::int64 pos = refineOnset (x, len, approx - spec.fftSize / 2, approx + spec.fftSize / 2);
+        if (pos > len - (juce::int64) (0.012 * sr)) continue;
+        if (! onsets.empty() && pos - onsets.back() < minGap)
+        {
+            // dos detecciones del mismo golpe: quedarse con la primera
+            continue;
+        }
+        onsets.push_back (pos);
+    }
+    std::sort (onsets.begin(), onsets.end());
+    if (onsets.empty()) return out;
+
+    // ---- 2. Huella de cada golpe (sin lo que ya sonaba antes) ----
+    const int H = (int) onsets.size();
+    std::vector<HitFeature> feats ((size_t) H);
+    std::vector<int> frameStart ((size_t) H), frameLimit ((size_t) H);
+    for (int h = 0; h < H; ++h)
+    {
+        auto& hf = feats[(size_t) h];
+        const juce::int64 pos = onsets[(size_t) h];
+        // cuadro cuya ventana es casi toda posterior al ataque
+        const int f0 = std::min (N - 1, (int) ((pos + spec.fftSize / 4 + hop - 1) / hop));
+        const juce::int64 nextPos = h + 1 < H ? onsets[(size_t) h + 1] : len + spec.fftSize;
+        const int fLimit = std::min (N - 1, (int) ((nextPos - spec.fftSize / 4) / hop));
+        frameStart[(size_t) h] = f0;
+        frameLimit[(size_t) h] = std::max (f0, fLimit);
+
+        // fondo: lo que sonaba justo antes del golpe (colas de otros sonidos)
+        float bg[numMel] {};
+        {
+            const int fb = (int) ((pos - spec.fftSize * 3 / 4) / hop);
+            int cnt = 0;
+            for (int n = fb - 1; n <= fb; ++n)
+                if (n >= 0 && n < N) { for (int k = 0; k < numMel; ++k) bg[k] += spec.frame (n)[k]; ++cnt; }
+            if (cnt > 0) for (auto& v : bg) v /= (float) cnt;
+        }
+
+        for (int s = 0; s < numSegments; ++s)
+        {
+            int a = f0 + (int) std::floor (segmentMs[s] * framesPerMs);
+            int b = f0 + (int) std::ceil (segmentMs[s + 1] * framesPerMs);
+            if (s == 0) b = std::max (a + 1, b);
+            b = std::min (b, s == 0 ? std::max (a + 1, frameLimit[(size_t) h] + 1) : frameLimit[(size_t) h] + 1);
+            b = std::min (b, N);
+            if (a >= b) { hf.valid[s] = false; continue; }
+            for (int n = a; n < b; ++n)
+                for (int k = 0; k < numMel; ++k) hf.seg[s][k] += spec.frame (n)[k];
+            for (int k = 0; k < numMel; ++k)
+                hf.seg[s][k] = std::max (hf.seg[s][k] / (float) (b - a) - bg[k], floorE);
+            hf.valid[s] = true;
+        }
+
+        float peak = -1000, sum = 0;
+        for (int k = 0; k < numMel; ++k) sum += hf.seg[0][k];
+        hf.energy = sum;
+        for (int s = 0; s < numSegments; ++s)
+            if (hf.valid[s])
+                for (int k = 0; k < numMel; ++k)
+                {
+                    hf.shape[s][k] = 10.0f * std::log10 (hf.seg[s][k] + floorE);
+                    if (s == 0) peak = std::max (peak, hf.shape[s][k]);
+                }
+        double meanDb = 0;
+        for (int k = 0; k < numMel; ++k) { hf.shape[0][k] = std::max (hf.shape[0][k], peak - 50.0f); meanDb += hf.shape[0][k]; }
+        meanDb /= numMel;
+        for (int s = 0; s < numSegments; ++s)
+            if (hf.valid[s])
+                for (int k = 0; k < numMel; ++k)
+                    hf.shape[s][k] = std::max (hf.shape[s][k], peak - 50.0f) - (float) meanDb;
+    }
+    if (shouldExit && shouldExit()) return out;
+
+    // ---- 3. Agrupar en sonidos distintos (la cantidad sale sola) ----
+    const float threshold = juce::jmap (juce::jlimit (0.0f, 1.0f, settings.separation), 14.0f, 3.0f);
+    int K = 0;
+    auto label = cluster (feats, threshold, K);
+
+    // plantilla tiempo-frecuencia de cada grupo: los 4 tramos (0-120 ms)
+    constexpr int fitDims = numMel * numSegments;
+    using Vec = std::vector<double>;
+    std::vector<Vec> centroid ((size_t) K, Vec (fitDims, 0.0));
+    std::vector<int> counts ((size_t) K, 0);
+    {
+        std::vector<std::array<int, numSegments>> segCount ((size_t) K);
+        for (auto& a : segCount) a.fill (0);
+        for (int h = 0; h < H; ++h)
+        {
+            const int c = label[(size_t) h];
+            const auto& hf = feats[(size_t) h];
+            // energia normalizada por golpe para que los golpes fuertes no dominen la forma
+            const double norm = 1.0 / (hf.energy + 1e-30);
+            for (int s = 0; s < numSegments; ++s)
+            {
+                if (! hf.valid[s]) continue;
+                for (int k = 0; k < numMel; ++k) centroid[(size_t) c][(size_t) (s * numMel + k)] += hf.seg[s][k] * norm;
+                segCount[(size_t) c][(size_t) s]++;
+            }
+            counts[(size_t) c]++;
+        }
+        for (int c = 0; c < K; ++c)
+        {
+            double meanE = 0;
+            for (int h = 0; h < H; ++h) if (label[(size_t) h] == c) meanE += feats[(size_t) h].energy;
+            meanE /= std::max (1, counts[(size_t) c]);
+            for (int s = 0; s < numSegments; ++s)
+                for (int k = 0; k < numMel; ++k)
+                {
+                    auto& v = centroid[(size_t) c][(size_t) (s * numMel + k)];
+                    if (segCount[(size_t) c][(size_t) s] > 0) v = v / segCount[(size_t) c][(size_t) s] * meanE;
+                    else v = s > 0 ? centroid[(size_t) c][(size_t) ((s - 1) * numMel + k)] * 0.5 : 0.0; // tramo tapado por el siguiente golpe
+                }
+        }
+    }
+
+    auto sumOf = [] (const Vec& v, int from, int to) { double s = 0; for (int i = from; i < to; ++i) s += v[(size_t) i]; return s; };
+    auto dbError = [&] (const Vec& target, const Vec& fit)
+    {
+        double peak = 0;
+        for (double v : target) peak = std::max (peak, v);
+        double e = 0; int n = 0;
+        for (size_t i = 0; i < target.size(); ++i)
+        {
+            if (target[i] < peak * 1e-4) continue;
+            const double d = 10.0 * std::log10 ((target[i] + 1e-30) / (fit[i] + peak * 1e-6));
+            e += d * d; ++n;
+        }
+        return n > 0 ? std::sqrt (e / n) : 100.0;
+    };
+
+#ifdef REDRUM_DEBUG
+    for (int c = 0; c < K; ++c)
+    {
+        std::printf ("cluster %d n=%d :", c, counts[(size_t) c]);
+        for (int h = 0; h < H; ++h) if (label[(size_t) h] == c) std::printf (" %.3f", onsets[(size_t) h] / sr);
+        std::printf ("\n");
+    }
+#endif
+    // ---- 4. Golpes simultaneos ----
+    // Un grupo "contiene" a otro si en las bandas propias del otro tiene su misma forma
+    // (p.ej. kick + hi-hat contiene al hi-hat). Lo que sobra es el otro sonido.
+    struct Contain { bool ok = false; double alpha = 0, score = 1e9; Vec residual; };
+    auto contains = [&] (const Vec& C, int a) -> Contain
+    {
+        Contain r;
+        const auto& A = centroid[(size_t) a];
+        double peakA = 0;
+        for (double v : A) peakA = std::max (peakA, v);
+        if (peakA <= 0) return r;
+        std::vector<int> Sa;
+        for (int i = 0; i < fitDims; ++i) if (A[(size_t) i] >= peakA * 0.0316) Sa.push_back (i); // -15 dB
+        if (Sa.size() < 4) return r;
+        std::vector<float> ratioDb;
+        for (int i : Sa) ratioDb.push_back ((float) (10.0 * std::log10 ((C[(size_t) i] + 1e-30) / A[(size_t) i])));
+        std::vector<float> sorted = ratioDb;
+        std::sort (sorted.begin(), sorted.end());
+        const float p20 = sorted[sorted.size() / 5];
+        double mean = 0, sq = 0;
+        for (float v : ratioDb) { mean += v; sq += v * v; }
+        mean /= ratioDb.size();
+        const double sdv = std::sqrt (std::max (0.0, sq / ratioDb.size() - mean * mean));
+        DBG_C ("\na=%d sd=%.2f", a, sdv);
+        if (sdv > 3.0) return r;
+        const double alpha = std::pow (10.0, p20 / 10.0);
+        double inSaC = 0, inSaA = 0;
+        for (int i : Sa) { inSaC += C[(size_t) i]; inSaA += alpha * A[(size_t) i]; }
+        DBG_C (" expl=%.2f", inSaA / inSaC);
+        if (inSaA < 0.6 * inSaC) return r;
+        Vec R (fitDims);
+        for (int i = 0; i < fitDims; ++i) R[(size_t) i] = std::max (C[(size_t) i] - alpha * A[(size_t) i], 0.0);
+        const double totR = sumOf (R, 0, fitDims), totC = sumOf (C, 0, fitDims);
+        double inSaR = 0;
+        for (int i : Sa) inSaR += R[(size_t) i];
+        DBG_C (" R/C=%.2f RinSa=%.2f", totR / totC, inSaR / totR);
+        if (totR < 0.2 * totC || inSaR > 0.35 * totR) return r;
+        // la parte del otro sonido tiene que pesar algo (no un roce)
+        double peakC = 0, peakCinSa = 0;
+        for (double v : C) peakC = std::max (peakC, v);
+        for (int i : Sa) peakCinSa = std::max (peakCinSa, C[(size_t) i]);
+        const double share = alpha * sumOf (A, 0, fitDims) / totC;
+        DBG_C (" share=%.4f lvl=%.1fdB", share, 10 * std::log10 (peakCinSa / peakC + 1e-30));
+        if (share < 0.0003 || peakCinSa < peakC * 6.3e-5) return r; // -42 dB
+        // el otro sonido debe ser una "isla": justo al lado de sus bandas el resto debe ser mucho mas debil
+        // (evita confundir un armonico del kick con una conga, por ejemplo)
+        std::vector<bool> inSa ((size_t) fitDims, false);
+        for (int i : Sa) inSa[(size_t) i] = true;
+        double neigh = 0; int nn = 0;
+        for (int i : Sa)
+        {
+            const int k = i % numMel;
+            for (int dk : { -2, -1, 1, 2 })
+            {
+                const int kk = k + dk;
+                if (kk < 0 || kk >= numMel || inSa[(size_t) (i + dk)]) continue;
+                neigh += R[(size_t) (i + dk)]; ++nn;
+            }
+        }
+        const double meanSaA = inSaA / Sa.size();
+        const double island = nn > 0 ? neigh / nn / (meanSaA + 1e-30) : 0.0;
+        DBG_C (" island=%.3f n=%d", island, (int) Sa.size());
+        if (island > 0.25) return r;
+        r.ok = true; r.alpha = alpha; r.score = sdv; r.residual = std::move (R);
+        return r;
+    };
+
+    enum class Kind { pure, contains, combo };
+    struct Decomp { Kind kind = Kind::pure; int a = -1, b = -1; double alpha = 0, beta = 0; Vec residual; };
+    std::vector<Decomp> dec ((size_t) K);
+    std::vector<bool> isPure ((size_t) K, true);
+    if (settings.splitSimultaneous && K >= 2)
+    {
+        std::vector<std::vector<Contain>> test ((size_t) K, std::vector<Contain> ((size_t) K));
+        for (int c = 0; c < K; ++c)
+            for (int a = 0; a < K; ++a)
+                if (a != c)
+                {
+                    test[(size_t) c][(size_t) a] = contains (centroid[(size_t) c], a);
+                    if (test[(size_t) c][(size_t) a].ok) isPure[(size_t) c] = false;
+                }
+        // cada grupo compuesto se explica con el grupo puro que mejor encaja
+        std::vector<Contain> best ((size_t) K);
+        std::vector<int> bestA ((size_t) K, -1);
+        for (int c = 0; c < K; ++c)
+            for (int a = 0; a < K; ++a)
+                if (a != c && isPure[(size_t) a] && test[(size_t) c][(size_t) a].ok
+                    && test[(size_t) c][(size_t) a].score < best[(size_t) c].score)
+                { best[(size_t) c] = test[(size_t) c][(size_t) a]; bestA[(size_t) c] = a; }
+        for (int c = 0; c < K; ++c)
+        {
+            const int a = bestA[(size_t) c];
+            if (a < 0) continue;
+            auto& d = dec[(size_t) c];
+            d.kind = Kind::contains; d.a = a; d.alpha = best[(size_t) c].alpha; d.residual = best[(size_t) c].residual;
+        }
+        // si lo que sobra es otro sonido que ya existe, este grupo desaparece
+        auto ownSpectrum = [&] (int b) -> const Vec& { return dec[(size_t) b].kind == Kind::contains ? dec[(size_t) b].residual : centroid[(size_t) b]; };
+        std::vector<int> mergedInto ((size_t) K, -1);
+        for (int c = 0; c < K; ++c)
+        {
+            auto& d = dec[(size_t) c];
+            if (d.kind != Kind::contains) continue;
+            const int a = d.a;
+            int bestB = -1; double bestErr = 3.0, bestBeta = 0;
+            for (int b = 0; b < K; ++b)
+            {
+                if (b == c || b == a || dec[(size_t) b].kind == Kind::combo) continue;
+                const auto& B = ownSpectrum (b);
+                double bb = 0, br = 0;
+                for (int i = 0; i < fitDims; ++i) { bb += B[(size_t) i] * B[(size_t) i]; br += B[(size_t) i] * d.residual[(size_t) i]; }
+                const double beta = br / (bb + 1e-30);
+                if (beta <= 0) continue;
+                Vec fit (fitDims);
+                for (int i = 0; i < fitDims; ++i) fit[(size_t) i] = beta * B[(size_t) i];
+                const double err = dbError (d.residual, fit);
+                if (err < bestErr) { bestErr = err; bestB = b; bestBeta = beta; }
+            }
+            if (bestB >= 0) { d.kind = Kind::combo; d.b = bestB; d.beta = bestBeta; mergedInto[(size_t) c] = bestB; }
+        }
+    }
+
+    // ---- 5. Lista final de golpes ----
+    // Cada golpe se revisa por separado: si encima del sonido principal hay otro sonido
+    // puro (p.ej. un hi-hat sobre el kick), se agrega tambien ese golpe.
+    struct RawHit { juce::int64 pos; float strength; int cluster; };
+    std::vector<RawHit> raw;
+    for (int h = 0; h < H; ++h)
+    {
+        const int c = label[(size_t) h];
+        const auto& hf = feats[(size_t) h];
+        const auto& d = dec[(size_t) c];
+        if (d.kind == Kind::combo)
+        {
+            const double scale = hf.energy / (sumOf (centroid[(size_t) c], 0, numMel) + 1e-30);
+            const Vec& B = dec[(size_t) d.b].kind == Kind::contains ? dec[(size_t) d.b].residual : centroid[(size_t) d.b];
+            raw.push_back ({ onsets[(size_t) h], (float) std::sqrt (d.alpha * sumOf (centroid[(size_t) d.a], 0, numMel) * scale), d.a });
+            raw.push_back ({ onsets[(size_t) h], (float) std::sqrt (d.beta * sumOf (B, 0, numMel) * scale), d.b });
+            out.combinedHits++;
+            continue;
+        }
+        Vec Ch (fitDims);
+        for (int sIdx = 0; sIdx < numSegments; ++sIdx)
+            for (int k = 0; k < numMel; ++k)
+                Ch[(size_t) (sIdx * numMel + k)] = hf.valid[sIdx] ? hf.seg[sIdx][k]
+                                                  : (sIdx > 0 ? Ch[(size_t) ((sIdx - 1) * numMel + k)] * 0.5 : 0.0);
+        bool extra = false;
+        if (settings.splitSimultaneous)
+        {
+            std::vector<bool> used ((size_t) K, false);
+            used[(size_t) c] = true;
+            for (int round = 0; round < 2; ++round)
+            {
+                int bestA = -1; Contain best;
+                for (int a = 0; a < K; ++a)
+                {
+                    if (used[(size_t) a] || ! isPure[(size_t) a] || dec[(size_t) a].kind != Kind::pure) continue;
+                    auto r = contains (Ch, a);
+                    if (r.ok && r.score < best.score) { best = std::move (r); bestA = a; }
+                }
+                if (bestA < 0) break;
+                raw.push_back ({ onsets[(size_t) h], (float) std::sqrt (best.alpha * sumOf (centroid[(size_t) bestA], 0, numMel)), bestA });
+                used[(size_t) bestA] = true;
+                Ch = best.residual;
+                extra = true;
+            }
+        }
+        raw.push_back ({ onsets[(size_t) h], (float) std::sqrt (std::max (sumOf (Ch, 0, numMel), 0.05 * hf.energy)), c });
+        if (extra) out.combinedHits++;
+    }
+
+    std::vector<int> soundClusters;
+    std::vector<int> soundOf ((size_t) K, -1);
+    for (int c = 0; c < K; ++c)
+        if (dec[(size_t) c].kind != Kind::combo) { soundOf[(size_t) c] = (int) soundClusters.size(); soundClusters.push_back (c); }
+
+    // ---- 6. Nombrar cada sonido segun su espectro y su caida ----
+    struct Desc { juce::String category; double decayMs, centroid; float low, mid, high; };
+    std::vector<Desc> desc;
+    for (int c : soundClusters)
+    {
+        const Vec& cen = dec[(size_t) c].kind == Kind::contains ? dec[(size_t) c].residual : centroid[(size_t) c];
+        double eLow = 0, eLowMid = 0, eMid = 0, eHigh = 0, tot = 0, logC = 0, domE = 0, domHz = 100;
+        for (int k = 0; k < numMel; ++k)
+        {
+            const double e = cen[(size_t) k] + cen[(size_t) (numMel + k)];
+            const double f = spec.bandHz[(size_t) k];
+            if (f < 120) eLow += e; else if (f < 500) eLowMid += e; else if (f < 4000) eMid += e; else eHigh += e;
+            tot += e; logC += e * std::log (f);
+            if (e > domE) { domE = e; domHz = f; }
+        }
+        tot = std::max (tot, 1e-30);
+        const double centroidHz = std::exp (logC / tot);
+
+        double lg = 0, ar = 0; int nb = 0;
+        for (int k = 0; k < numMel; ++k)
+        {
+            const double f = spec.bandHz[(size_t) k];
+            if (f < 200 || f > 12000) continue;
+            const double e = cen[(size_t) k] + 1e-30;
+            lg += std::log (e); ar += e; ++nb;
+        }
+        const double flatness = nb > 0 ? std::exp (lg / nb) / (ar / nb) : 0;
+
+        // caida: tiempo hasta bajar 20 dB en las bandas dominantes de este sonido
+        std::vector<int> bands ((size_t) numMel);
+        std::iota (bands.begin(), bands.end(), 0);
+        std::sort (bands.begin(), bands.end(), [&] (int p, int q) { return cen[(size_t) p] > cen[(size_t) q]; });
+        std::vector<bool> use ((size_t) numMel, false);
+        double acc = 0;
+        const double sum0 = sumOf (cen, 0, numMel);
+        for (int b : bands) { use[(size_t) b] = true; acc += cen[(size_t) b]; if (acc > 0.7 * sum0) break; }
+
+        std::vector<float> decays, lowerBounds;
+        for (int h = 0; h < H; ++h)
+        {
+            if (label[(size_t) h] != c) continue;
+            const int f0 = frameStart[(size_t) h], fl = frameLimit[(size_t) h];
+            auto bandE = [&] (int n) { float s = 0; for (int k = 0; k < numMel; ++k) if (use[(size_t) k]) s += spec.frame (n)[k]; return s; };
+            float peak = 0; int peakN = f0;
+            for (int n = f0; n <= std::min (fl, f0 + (int) std::lround (30 * framesPerMs)); ++n)
+                if (bandE (n) > peak) { peak = bandE (n); peakN = n; }
+            bool reached = false;
+            for (int n = peakN; n <= fl; ++n)
+                if (bandE (n) < peak * 0.01f) { decays.push_back ((float) ((n - f0) / framesPerMs + 6.0)); reached = true; break; }
+            if (! reached) lowerBounds.push_back ((float) ((fl - f0) / framesPerMs + 6.0));
+        }
+        double decay = 0;
+        if (! decays.empty() && decays.size() >= lowerBounds.size())
+            decay = median (decays);
+        else if (! lowerBounds.empty())
+            decay = std::max ((double) *std::max_element (lowerBounds.begin(), lowerBounds.end()),
+                              decays.empty() ? 0.0 : (double) median (decays));
+
+        const double low = eLow / tot, lowMid = eLowMid / tot, mid = eMid / tot, high = eHigh / tot;
+        DBG_C ("sonido c=%d low=%.2f lowmid=%.2f mid=%.2f high=%.2f cent=%.0f dom=%.0f flat=%.2f decay=%.0f\n", c, low, lowMid, mid, high, centroidHz, domHz, flatness, decay);
+        juce::String cat;
+        if (low + 0.5 * lowMid > 0.55 && domHz < 160)
+            cat = decay > 400 ? "808" : "Kick";
+        else if (high > 0.55)
+            cat = decay < 100 ? (centroidHz < 6000 && decay < 50 && flatness > 0.5 ? "Shaker" : "Hi-Hat cerrado")
+                              : decay < 400 ? "Hi-Hat abierto" : "Platillo";
+        else if (flatness > 0.3 && mid + high > 0.25)
+            cat = (low + lowMid > 0.15) ? "Snare" : "Clap";
+        else if (domHz < 230 && decay > 100)
+            cat = "Tom";
+        else if (decay < 50 && centroidHz > 1500)
+            cat = "Rim / Clave";
+        else if (centroidHz < 2500)
+            cat = "Conga / Bongo";
+        else
+            cat = "Percusion";
+
+        desc.push_back ({ cat, decay, centroidHz, (float) low, (float) (lowMid + mid), (float) high });
+    }
+
+    // ordenar casillas: kick, snare, ... y dentro de cada tipo de grave a agudo
+    std::vector<int> order (soundClusters.size());
+    std::iota (order.begin(), order.end(), 0);
+    std::sort (order.begin(), order.end(), [&] (int p, int q)
+    {
+        const int cp = categoryOrder().indexOf (desc[(size_t) p].category), cq = categoryOrder().indexOf (desc[(size_t) q].category);
+        if (cp != cq) return cp < cq;
+        return desc[(size_t) p].centroid < desc[(size_t) q].centroid;
+    });
+    std::vector<int> finalIndex (soundClusters.size());
+    for (size_t i = 0; i < order.size(); ++i) finalIndex[(size_t) order[i]] = (int) i;
+
+    out.sounds.resize (soundClusters.size());
+    std::map<juce::String, int> seen, total;
+    for (auto& d : desc) total[d.category]++;
+    for (size_t i = 0; i < order.size(); ++i)
+    {
+        const auto& d = desc[(size_t) order[i]];
+        auto& s = out.sounds[i];
+        s.category = d.category;
+        const int nth = ++seen[d.category];
+        s.label = total[d.category] > 1 ? d.category + " " + juce::String (nth) : d.category;
+        s.decayMs = d.decayMs; s.lowFrac = d.low; s.midFrac = d.mid; s.highFrac = d.high;
+    }
+
+    std::vector<float> maxStrength (out.sounds.size(), 1e-12f);
+    for (auto& r : raw)
+    {
+        const int s = finalIndex[(size_t) soundOf[(size_t) r.cluster]];
+        maxStrength[(size_t) s] = std::max (maxStrength[(size_t) s], r.strength);
+    }
+    for (auto& r : raw)
+    {
+        Hit hit;
+        hit.position = r.pos;
+        hit.sound = finalIndex[(size_t) soundOf[(size_t) r.cluster]];
+        hit.gain = juce::jlimit (0.05f, 1.0f, r.strength / maxStrength[(size_t) hit.sound]);
+        out.hits.push_back (hit);
+    }
+    std::stable_sort (out.hits.begin(), out.hits.end(), [] (const Hit& a, const Hit& b) { return a.position < b.position; });
+    updateCounts (out);
+    return out;
+}
+
+void updateCounts (Analysis& a)
+{
+    for (auto& s : a.sounds) { s.count = 0; s.exampleHit = -1; }
+    std::vector<double> bestScore (a.sounds.size(), -1.0);
+    for (int i = 0; i < (int) a.hits.size(); ++i)
+    {
+        const auto& h = a.hits[(size_t) i];
+        if (h.sound < 0 || h.sound >= (int) a.sounds.size()) continue;
+        a.sounds[(size_t) h.sound].count++;
+        // ejemplo: golpe fuerte, solo, y con espacio hasta el siguiente
+        juce::int64 gap = a.length - h.position;
+        bool alone = true;
+        for (int j = 0; j < (int) a.hits.size(); ++j)
+        {
+            if (j == i) continue;
+            const auto d = a.hits[(size_t) j].position - h.position;
+            if (d == 0) alone = false;
+            if (d > 0) gap = std::min (gap, d);
+        }
+        const double score = std::min ((double) gap / a.sampleRate, 0.4) * h.gain * (alone ? 2.0 : 1.0);
+        if (score > bestScore[(size_t) h.sound]) { bestScore[(size_t) h.sound] = score; a.sounds[(size_t) h.sound].exampleHit = i; }
+    }
+}
+
+
+juce::AudioBuffer<float> resample (const juce::AudioBuffer<float>& in, double fromRate, double toRate)
+{
+    if (std::abs (fromRate - toRate) < 0.5 || in.getNumSamples() == 0)
+        return juce::AudioBuffer<float> (in);
+    const double ratio = fromRate / toRate;
+    const int outLen = (int) std::ceil (in.getNumSamples() / ratio);
+    juce::AudioBuffer<float> out (in.getNumChannels(), outLen);
+    for (int ch = 0; ch < in.getNumChannels(); ++ch)
+    {
+        // copia con relleno para que el interpolador no lea fuera
+        std::vector<float> padded ((size_t) in.getNumSamples() + 16, 0.0f);
+        std::copy (in.getReadPointer (ch), in.getReadPointer (ch) + in.getNumSamples(), padded.begin());
+        juce::LagrangeInterpolator interp;
+        interp.process (ratio, padded.data(), out.getWritePointer (ch), outLen);
+    }
+    return out;
+}
+
+juce::AudioBuffer<float> render (const Analysis& a, const std::vector<Replacement>& reps,
+                                 double outRate, bool useDynamics, bool wrapTails)
+{
+    const auto outLen = (int) std::lround ((double) a.length * outRate / a.sampleRate);
+    juce::AudioBuffer<float> out (2, std::max (1, outLen));
+    out.clear();
+    if (outLen <= 0) return out;
+
+    std::vector<juce::AudioBuffer<float>> conv (a.sounds.size());
+    for (size_t s = 0; s < a.sounds.size() && s < reps.size(); ++s)
+        if (reps[s].buffer != nullptr && reps[s].buffer->getNumSamples() > 0)
+            conv[s] = resample (*reps[s].buffer, reps[s].sampleRate, outRate);
+
+    for (const auto& h : a.hits)
+    {
+        if (h.sound < 0 || h.sound >= (int) conv.size() || conv[(size_t) h.sound].getNumSamples() == 0) continue;
+        const auto& src = conv[(size_t) h.sound];
+        const float g = (useDynamics ? h.gain : 1.0f) * reps[(size_t) h.sound].volume;
+        const auto start = (juce::int64) std::llround ((double) h.position * outRate / a.sampleRate);
+        for (int ch = 0; ch < 2; ++ch)
+        {
+            const float* in = src.getReadPointer (std::min (ch, src.getNumChannels() - 1));
+            float* o = out.getWritePointer (ch);
+            for (int i = 0; i < src.getNumSamples(); ++i)
+            {
+                juce::int64 p = start + i;
+                if (p >= outLen) { if (! wrapTails) break; p %= outLen; }
+                o[p] += in[i] * g;
+            }
+        }
+    }
+    return out;
+}
+
+juce::AudioBuffer<float> extractExample (const Analysis& a, const juce::AudioBuffer<float>& loop, int soundIndex)
+{
+    if (soundIndex < 0 || soundIndex >= (int) a.sounds.size()) return {};
+    const int hi = a.sounds[(size_t) soundIndex].exampleHit;
+    if (hi < 0) return {};
+    const auto pos = a.hits[(size_t) hi].position;
+    juce::int64 end = std::min<juce::int64> (loop.getNumSamples(), pos + (juce::int64) (0.7 * a.sampleRate));
+    for (const auto& h : a.hits)
+        if (h.position > pos + (juce::int64) (0.01 * a.sampleRate)) { end = std::min (end, h.position); break; }
+    const auto start = std::max<juce::int64> (0, pos - (juce::int64) (0.003 * a.sampleRate));
+    end = std::max (end, std::min<juce::int64> (loop.getNumSamples(), start + (juce::int64) (0.06 * a.sampleRate)));
+    const int n = (int) (end - start);
+    if (n <= 0) return {};
+    juce::AudioBuffer<float> out (loop.getNumChannels(), n);
+    for (int ch = 0; ch < loop.getNumChannels(); ++ch)
+        out.copyFrom (ch, 0, loop, ch, (int) start, n);
+    const int fade = std::min (n / 4, (int) (0.005 * a.sampleRate));
+    out.applyGainRamp (n - fade, fade, 1.0f, 0.0f);
+    return out;
+}
+
+} // namespace redrum

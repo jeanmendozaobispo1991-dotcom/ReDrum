@@ -1,0 +1,11 @@
+build/
+build-*/
+cmake-build-*/
+.vs/
+.vscode/
+.idea/
+*.user
+.DS_Store
+*.wav
+*.mid
+!docs/*.png

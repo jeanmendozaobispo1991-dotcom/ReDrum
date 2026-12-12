@@ -1,0 +1,69 @@
+name: Build VST3
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Prueba del analizador
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libgl-dev
+      - name: Compilar prueba
+        run: |
+          cmake -S ReDrum -B build -DCMAKE_BUILD_TYPE=Release -DREDRUM_COPY=OFF -DREDRUM_TESTS=ON
+          cmake --build build --config Release --target AnalyzerTest --parallel
+      - name: Ejecutar prueba
+        run: ./build/AnalyzerTest_artefacts/Release/AnalyzerTest
+
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            name: Windows
+          - os: macos-latest
+            name: macOS
+          - os: ubuntu-latest
+            name: Linux
+    runs-on: ${{ matrix.os }}
+    name: ${{ matrix.name }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Dependencias (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libfreetype-dev libfontconfig1-dev \
+            libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxext-dev libgl-dev
+
+      - name: Configurar
+        run: cmake -S ReDrum -B build -DCMAKE_BUILD_TYPE=Release -DREDRUM_COPY=OFF -DCMAKE_OSX_ARCHITECTURES="arm64;x86_64"
+
+      - name: Compilar
+        run: cmake --build build --config Release --target ReDrum_VST3 ReDrum_Standalone --parallel
+
+      - name: Subir VST3
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReDrum-${{ matrix.name }}-VST3
+          path: |
+            build/ReDrum_artefacts/**/VST3/ReDrum.vst3
+          if-no-files-found: error
+
+      - name: Subir app independiente
+        uses: actions/upload-artifact@v4
+        with:
+          name: ReDrum-${{ matrix.name }}-Standalone
+          path: |
+            build/ReDrum_artefacts/**/Standalone/*
+          if-no-files-found: warn
