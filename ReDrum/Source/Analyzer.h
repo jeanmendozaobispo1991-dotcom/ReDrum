@@ -13,6 +13,7 @@ struct Hit
     juce::int64 position = 0;  // muestra donde empieza el golpe (en la frecuencia del loop)
     float gain = 1.0f;         // fuerza relativa (1 = el golpe mas fuerte de su sonido)
     int sound = -1;            // indice del sonido (casilla) al que pertenece
+    float level = 0;           // nivel absoluto en su stem (uso interno del analisis)
 };
 
 // Un sonido distinto encontrado en el loop (una casilla).
@@ -24,6 +25,8 @@ struct Sound
     int exampleHit = -1;       // indice de un golpe tipico para escucharlo
     double decayMs = 0;        // caida estimada
     float lowFrac = 0, midFrac = 0, highFrac = 0; // reparto de energia
+    double centroidHz = 0;
+    int stem = -1;             // stem donde se encontro (-1 = sin separar)
 };
 
 struct Analysis
@@ -33,13 +36,15 @@ struct Analysis
     std::vector<Hit> hits;     // ordenados por posicion
     std::vector<Sound> sounds; // ordenados: kick, snare, clap, hats, ...
     int combinedHits = 0;      // golpes que eran dos sonidos a la vez
+    std::vector<juce::AudioBuffer<float>> stems; // Kick, Snare, Hats, Resto (si se separo)
 };
 
 struct AnalysisSettings
 {
     float sensitivity = 0.5f;  // 0..1: mas alto = detecta golpes mas suaves
     float separation  = 0.4f;  // 0..1: mas alto = separa en mas sonidos distintos
-    bool splitSimultaneous = true; // separar golpes dobles (kick + hi-hat a la vez)
+    bool splitSimultaneous = true; // separar golpes dobles (kick + hi-hat a la vez) sin stems
+    bool separateStems = true;     // separar en stems antes de analizar (recomendado)
 };
 
 // Analiza un loop (mono). Puede tardar un poco: llamar fuera del hilo de audio.

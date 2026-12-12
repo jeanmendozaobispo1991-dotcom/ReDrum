@@ -98,6 +98,7 @@ private:
     void chooseLoop();
     void showMessage (const juce::String& text);
     void updateMonitorButtons();
+    void updateStemButtons();
     double currentBpm() const;
 
     ReDrumProcessor& proc;
@@ -106,7 +107,10 @@ private:
     juce::TextButton loadLoopButton, analyseButton;
     juce::Label loopName, status, sensLabel, sepLabel;
     juce::Slider sensitivity, separation;
-    juce::ToggleButton splitToggle;
+    juce::ToggleButton splitToggle, stemsToggle;
+    juce::Label stemsLabel;
+    juce::TextButton stemButtons[redrum::numStems];
+    juce::TextButton exportStemsButton;
 
     ui::WaveformView waveform;
     juce::Label hint;

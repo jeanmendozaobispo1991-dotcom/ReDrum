@@ -409,6 +409,46 @@ ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
     splitToggle.onClick = [this] { proc.settings.splitSimultaneous = splitToggle.getToggleState(); proc.startAnalysis(); };
     addAndMakeVisible (splitToggle);
 
+    stemsToggle.setButtonText ("Separar stems");
+    stemsToggle.setTooltip (tr ("Separa el loop en Kick, Snare, Hi-hats, Percusión y Resto (bajo, melodía) antes de analizar. "
+                                "Así cada golpe se reconoce sin lo que suena encima."));
+    stemsToggle.setToggleState (proc.settings.separateStems, juce::dontSendNotification);
+    stemsToggle.onClick = [this]
+    {
+        proc.settings.separateStems = stemsToggle.getToggleState();
+        splitToggle.setEnabled (! proc.settings.separateStems);
+        proc.startAnalysis();
+    };
+    addAndMakeVisible (stemsToggle);
+    splitToggle.setEnabled (! proc.settings.separateStems);
+
+    stemsLabel.setText (tr ("Oír stems:"), juce::dontSendNotification);
+    stemsLabel.setColour (juce::Label::textColourId, dimText);
+    addAndMakeVisible (stemsLabel);
+    const char* stemShort[] = { "Kick", "Snare / Clap", "Hi-Hats", "", "Resto" };
+    for (int i = 0; i < redrum::numStems; ++i)
+    {
+        stemButtons[i].setButtonText (i == redrum::stemPerc ? tr ("Percusión") : juce::String (stemShort[i]));
+        stemButtons[i].setTooltip (tr ("Escucha el stem \"") + redrum::stemName (i) + tr ("\" (clic otra vez para detener)"));
+        stemButtons[i].setClickingTogglesState (false);
+        stemButtons[i].onClick = [this, i] { proc.auditionStem (i); updateStemButtons(); };
+        addAndMakeVisible (stemButtons[i]);
+    }
+    exportStemsButton.setButtonText ("Exportar stems");
+    exportStemsButton.setTooltip ("Guarda los 5 stems como archivos WAV en una carpeta");
+    exportStemsButton.onClick = [this]
+    {
+        chooser = std::make_unique<juce::FileChooser> ("Elige la carpeta para los stems", proc.getLoopFile().getParentDirectory());
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
+                              [this] (const juce::FileChooser& fc)
+                              {
+                                  auto f = fc.getResult();
+                                  if (f == juce::File()) return;
+                                  showMessage (proc.exportStems (f) ? "Stems guardados en " + f.getFullPathName() : "No se pudieron guardar los stems");
+                              });
+    };
+    addAndMakeVisible (exportStemsButton);
+
     analyseButton.setButtonText ("Analizar de nuevo");
     analyseButton.onClick = [this] { proc.startAnalysis(); };
     addAndMakeVisible (analyseButton);
@@ -601,7 +641,20 @@ void ReDrumEditor::refreshAll()
     playButton.setEnabled (proc.hasLoop());
     playButton.setButtonText (proc.isPlaying() ? "Detener" : "Reproducir");
     updateMonitorButtons();
+    updateStemButtons();
     waveform.refresh();
+}
+
+void ReDrumEditor::updateStemButtons()
+{
+    const bool has = proc.hasStems();
+    const int playingStem = proc.getAuditionStem();
+    for (int i = 0; i < redrum::numStems; ++i)
+    {
+        stemButtons[i].setEnabled (has);
+        stemButtons[i].setToggleState (playingStem == i, juce::dontSendNotification);
+    }
+    exportStemsButton.setEnabled (has);
 }
 
 void ReDrumEditor::changeListenerCallback (juce::ChangeBroadcaster*) { refreshAll(); }
@@ -615,6 +668,7 @@ void ReDrumEditor::timerCallback()
         refreshAll();
     }
     updateMonitorButtons();
+    updateStemButtons();
 }
 
 void ReDrumEditor::chooseLoop()
@@ -675,16 +729,17 @@ void ReDrumEditor::resized()
     row1.removeFromLeft (10);
     analyseButton.setBounds (row1.removeFromRight (140));
     row1.removeFromRight (10);
-    splitToggle.setBounds (row1.removeFromRight (130));
-    row1.removeFromRight (10);
+    splitToggle.setBounds (row1.removeFromRight (124));
+    stemsToggle.setBounds (row1.removeFromRight (124));
+    row1.removeFromRight (6);
     {
-        auto s = row1.removeFromRight (170);
+        auto s = row1.removeFromRight (150);
         sepLabel.setBounds (s.removeFromTop (14));
         separation.setBounds (s);
     }
     row1.removeFromRight (10);
     {
-        auto s = row1.removeFromRight (170);
+        auto s = row1.removeFromRight (150);
         sensLabel.setBounds (s.removeFromTop (14));
         sensitivity.setBounds (s);
     }
@@ -726,7 +781,17 @@ void ReDrumEditor::resized()
     const int waveH = juce::jlimit (150, 300, (int) (r.getHeight() * 0.40f));
     waveform.setBounds (r.removeFromTop (waveH));
     hint.setBounds (r.removeFromTop (20));
-    r.removeFromTop (4);
+    {
+        auto sr = r.removeFromTop (30).reduced (0, 2);
+        stemsLabel.setBounds (sr.removeFromLeft (80));
+        for (int i = 0; i < redrum::numStems; ++i)
+        {
+            stemButtons[i].setBounds (sr.removeFromLeft (110));
+            sr.removeFromLeft (6);
+        }
+        exportStemsButton.setBounds (sr.removeFromRight (140));
+    }
+    r.removeFromTop (6);
     slotViewport.setBounds (r);
     const int rowH = 56;
     slotContainer.setSize (r.getWidth() - (rows.size() * rowH > (size_t) r.getHeight() ? slotViewport.getScrollBarThickness() : 0),

@@ -4,6 +4,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
 #include "Analyzer.h"
+#include "Separator.h"
 
 // Una casilla: un sonido detectado en el loop y el sample del usuario que lo reemplaza.
 struct Slot
@@ -68,6 +69,10 @@ public:
 
     void auditionOriginal (int slot);
     void auditionSample (int slot);
+    void auditionStem (int stem);      // reproduce un stem completo (otra vez = detener)
+    int getAuditionStem();             // -1 si no suena ningun stem
+    bool hasStems() const { return analysis.stems.size() == (size_t) redrum::numStems; }
+    bool exportStems (const juce::File& folder);
 
     void setPlaying (bool shouldPlay);
     bool isPlaying() const { return playing.load(); }
@@ -123,6 +128,7 @@ private:
     juce::SpinLock playLock;
     std::unique_ptr<juce::AudioBuffer<float>> playOriginal, playRendered, playAudition;
     juce::int64 playPos = 0, auditionPos = 0;
+    int auditionStemIndex = -1;
     std::atomic<bool> playing { false };
     std::atomic<double> hostRate { 44100.0 };
     std::atomic<double> hostBpm { 0.0 };

@@ -129,7 +129,7 @@ bool ReDrumProcessor::loadLoop (const juce::File& file, juce::String& error)
 {
     juce::AudioBuffer<float> buf;
     double rate = 44100;
-    if (! loadAudio (file, buf, rate, error, 120.0)) return false;
+    if (! loadAudio (file, buf, rate, error, 60.0)) return false;
     loopFile = file;
     loop = std::move (buf);
     loopRate = rate;
@@ -325,11 +325,51 @@ void ReDrumProcessor::rebuildPlayBuffers()
 void ReDrumProcessor::setAudition (const juce::AudioBuffer<float>& buffer, double rate)
 {
     auto b = std::make_unique<juce::AudioBuffer<float>> (redrum::resample (buffer, rate, hostRate.load()));
+    auditionStemIndex = -1;
     {
         const juce::SpinLock::ScopedLockType sl (playLock);
         std::swap (playAudition, b);
         auditionPos = 0;
     }
+}
+
+void ReDrumProcessor::auditionStem (int stem)
+{
+    if (! hasStems() || stem < 0 || stem >= redrum::numStems) return;
+    if (auditionStemIndex == stem)
+    {
+        const juce::SpinLock::ScopedLockType sl (playLock);
+        auditionPos = playAudition != nullptr ? playAudition->getNumSamples() : 0;
+        auditionStemIndex = -1;
+        return;
+    }
+    setAudition (analysis.stems[(size_t) stem], loopRate);
+    auditionStemIndex = stem;
+}
+
+int ReDrumProcessor::getAuditionStem()
+{
+    const juce::SpinLock::ScopedLockType sl (playLock);
+    if (playAudition == nullptr || auditionPos >= playAudition->getNumSamples()) auditionStemIndex = -1;
+    return auditionStemIndex;
+}
+
+bool ReDrumProcessor::exportStems (const juce::File& folder)
+{
+    if (! hasStems()) return false;
+    folder.createDirectory();
+    const char* names[] = { "Kick", "Snare", "HiHats", "Percusion", "Resto" };
+    const auto base = loopFile.getFileNameWithoutExtension().replaceCharacters (" ", "_");
+    juce::WavAudioFormat wav;
+    for (int s = 0; s < redrum::numStems; ++s)
+    {
+        auto f = folder.getChildFile (base + "_stem_" + names[s] + ".wav");
+        f.deleteFile();
+        const auto& b = analysis.stems[(size_t) s];
+        std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (new juce::FileOutputStream (f), loopRate, 1, 24, {}, 0));
+        if (w == nullptr || ! w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples())) return false;
+    }
+    return true;
 }
 
 void ReDrumProcessor::auditionOriginal (int s)
@@ -458,6 +498,7 @@ void ReDrumProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("sensitivity", settings.sensitivity, nullptr);
     state.setProperty ("separation", settings.separation, nullptr);
     state.setProperty ("split", settings.splitSimultaneous, nullptr);
+    state.setProperty ("stems", settings.separateStems, nullptr);
     state.setProperty ("dynamics", useDynamics, nullptr);
     state.setProperty ("wrap", wrapTails, nullptr);
 
@@ -493,13 +534,14 @@ void ReDrumProcessor::setStateInformation (const void* data, int sizeInBytes)
     settings.sensitivity = (float) state.getProperty ("sensitivity", 0.5f);
     settings.separation = (float) state.getProperty ("separation", 0.4f);
     settings.splitSimultaneous = (bool) state.getProperty ("split", true);
+    settings.separateStems = (bool) state.getProperty ("stems", true);
     useDynamics = (bool) state.getProperty ("dynamics", true);
     wrapTails = (bool) state.getProperty ("wrap", true);
 
     juce::File lf (state.getProperty ("loop").toString());
     juce::String err;
     juce::AudioBuffer<float> buf; double rate = 44100;
-    if (lf.getFullPathName().isEmpty() || ! loadAudio (lf, buf, rate, err, 120.0)) { sendChangeMessage(); return; }
+    if (lf.getFullPathName().isEmpty() || ! loadAudio (lf, buf, rate, err, 60.0)) { sendChangeMessage(); return; }
     loopFile = lf; loop = std::move (buf); loopRate = rate;
 
     redrum::Analysis a;

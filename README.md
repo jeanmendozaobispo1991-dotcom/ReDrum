@@ -6,19 +6,24 @@ Plugin VST3 que **reconoce los sonidos de un loop de percusión de mala calidad*
 
 ## Qué hace
 
-1. Cargas un loop de percusión (WAV, MP3, FLAC, AIFF u OGG; hasta 2 minutos).
-2. El plugin lo analiza y te dice **cuántos sonidos distintos tiene** y en cuántos golpes:
+1. Cargas un loop de percusión (WAV, MP3, FLAC, AIFF u OGG; hasta 1 minuto).
+2. **Separa el loop en stems**: Kick, Snare/Clap, Hi-Hats/Platillos, Percusión (congas, toms) y Resto (bajo, melodías).
+3. Analiza cada stem por separado y te dice **cuántos sonidos distintos tiene** y en cuántos golpes:
    *"Se detectaron 6 sonidos distintos en 26 golpes"*.
-3. Crea **una casilla por cada sonido**, con un nombre según cómo suena:
+4. Crea **una casilla por cada sonido**, con un nombre según cómo suena:
    Kick, 808, Snare, Clap, Rim / Clave, Hi-Hat cerrado, Hi-Hat abierto, Platillo, Tom, Conga / Bongo, Shaker o Percusión.
    Si el nombre no es correcto, lo cambias en la lista desplegable.
-4. En cada casilla puedes **oír el sonido original** y **cargar tu sample** de buena calidad (arrastrándolo o con un clic).
-5. El plugin genera el loop nuevo: cada golpe se reemplaza por tu sample, en el mismo momento y con la misma fuerza.
-6. Exportas el resultado como **WAV** o como **MIDI** (una nota por sonido, con velocidad), o lo **arrastras directo a tu DAW**.
+5. En cada casilla puedes **oír el sonido original** y **cargar tu sample** de buena calidad (arrastrándolo o con un clic).
+6. El plugin genera el loop nuevo: cada golpe se reemplaza por tu sample, en el mismo momento y con la misma fuerza.
+7. Exportas el resultado como **WAV** o como **MIDI** (una nota por sonido, con velocidad), o lo **arrastras directo a tu DAW**.
 
-### Golpes dobles
-Si dos sonidos suenan a la vez (por ejemplo, kick + hi-hat), el plugin intenta separarlos y pone los dos samples.
-Funciona mejor cuando cada sonido también aparece solo en alguna parte del loop.
+### Separador de stems
+Antes de reconocer los golpes, el plugin separa el loop en 5 stems. Así cada golpe se analiza **sin lo que suena encima**
+(el bajo, la melodía o el hi-hat que cae junto al kick), y un mismo kick ya no aparece como 3 kicks distintos.
+- **Oír stems**: escucha cada stem para ver qué quedó en cada uno (clic otra vez para detener).
+- **Exportar stems**: guarda los 5 stems como WAV en la carpeta que elijas.
+- Si un loop se analiza mejor sin separar, apaga **Separar stems**; entonces se activa **Golpes dobles**, que intenta
+  separar los sonidos simultáneos de otra forma.
 
 ### Corregir a mano
 La IA puede equivocarse, así que puedes editar el resultado sobre la forma de onda:
@@ -30,7 +35,8 @@ La IA puede equivocarse, así que puedes editar el resultado sobre la forma de o
 |---|---|
 | Sensibilidad de golpes | Más alto detecta también los golpes suaves (ghost notes). Si aparecen golpes falsos, bájala. |
 | Separación de sonidos | Más alto separa en más sonidos distintos; más bajo junta los parecidos. Si un mismo kick sale en dos casillas, bájala. |
-| Golpes dobles | Activa o desactiva la separación de sonidos simultáneos. |
+| Separar stems | Separa el loop en stems antes de analizar (recomendado). |
+| Golpes dobles | Solo sin stems: intenta separar sonidos simultáneos (kick + hi-hat). |
 | Original / Nuevo | Compara el loop original con el rehecho. |
 | Seguir al DAW | Cuando el DAW reproduce, el loop suena sincronizado con la línea de tiempo. |
 | Dinámica | Respeta la fuerza de cada golpe. Apágalo para que todos suenen igual. |
@@ -52,7 +58,12 @@ También está **ReDrum-Windows-Standalone**, una versión que funciona sin DAW.
 
 No usa una red neuronal ni internet; todo se calcula en tu PC en uno o dos segundos:
 
-1. **Detección de golpes**: flujo espectral sobre un espectrograma en escala mel, con umbral adaptativo. Luego ubica el inicio exacto de cada ataque (precisión menor a 1 ms).
+0. **Separación de stems**: primero separa lo sostenido (bajo, acordes) de lo percusivo con filtros de mediana.
+   Después divide la percusión con **NMFD** (factorización no negativa convolutiva, aprendizaje no supervisado):
+   parte de 4 plantillas (kick, snare, hi-hat, percusión tonal) que se adaptan a cómo suena tu loop, y reconstruye
+   cada stem con máscaras de Wiener. Los golpes se detectan en las activaciones de cada stem, y se descartan las
+   fugas (un golpe débil en un stem que coincide con uno fuerte en otro stem cercano en frecuencia).
+1. **Detección de golpes**: flujo espectral sobre un espectrograma en escala mel, con umbral adaptativo (sin stems). Luego ubica el inicio exacto de cada ataque (precisión menor a 1 ms).
 2. **Huella de cada golpe**: espectro en 4 tramos de tiempo (0 a 120 ms), restando lo que ya sonaba antes del golpe (colas de otros sonidos).
 3. **Agrupamiento**: agrupamiento jerárquico (aprendizaje no supervisado). Golpes parecidos se juntan y **el número de sonidos sale solo**.
 4. **Golpes dobles**: revisa golpe por golpe si encima del sonido principal hay otro sonido conocido.
@@ -73,5 +84,7 @@ Prueba del analizador (crea un loop sintético degradado y comprueba lo que dete
 cmake -S ReDrum -B build -DREDRUM_TESTS=ON
 cmake --build build --config Release --target AnalyzerTest
 ./build/AnalyzerTest_artefacts/Release/AnalyzerTest            # prueba sintética
+REDRUM_HARD=1 ./build/AnalyzerTest_artefacts/Release/AnalyzerTest  # con bajo y acordes debajo
 ./build/AnalyzerTest_artefacts/Release/AnalyzerTest mi_loop.wav  # ver qué detecta en tu loop
+./build/AnalyzerTest_artefacts/Release/AnalyzerTest --stems mi_loop.wav  # guardar los stems de tu loop
 ```

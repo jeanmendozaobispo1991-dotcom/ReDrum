@@ -1,4 +1,5 @@
 #include "Analyzer.h"
+#include "Separator.h"
 #include <juce_dsp/juce_dsp.h>
 #include <algorithm>
 #include <cmath>
@@ -284,8 +285,11 @@ int midiNoteFor (const juce::String& c)
     return 60;
 }
 
-Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const AnalysisSettings& settings,
-                  std::function<bool()> shouldExit)
+// Analiza una senal (el loop entero o un stem). Si 'activation' no es nulo, los golpes
+// se toman de las activaciones del separador en lugar del flujo espectral.
+static Analysis analyseCore (const juce::AudioBuffer<float>& mono, double sr, const AnalysisSettings& settings,
+                             const std::function<bool()>& shouldExit, const std::vector<float>* activation,
+                             int actHop, int actFft, int stem)
 {
     Analysis out;
     out.sampleRate = sr;
@@ -346,6 +350,42 @@ Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const Analysi
     const juce::int64 minGap = (juce::int64) (0.030 * sr);
 
     std::vector<juce::int64> onsets;
+    if (activation != nullptr)
+    {
+        // golpes = picos de la activacion de este stem
+        const auto& act = *activation;
+        const int NA = (int) act.size();
+        const float amax = NA > 0 ? *std::max_element (act.begin(), act.end()) : 0.0f;
+        const float thrRel = juce::jmap (sens, 0.30f, 0.04f);
+        const int aPeak = std::max (1, (int) std::lround (0.025 * sr / actHop));
+        const int aMed = std::max (2, (int) std::lround (0.15 * sr / actHop));
+        for (int n = 0; n < NA && amax > 0 && (int) onsets.size() < maxHits; ++n)
+        {
+            const float v = act[(size_t) n];
+            if (v < thrRel * amax) continue;
+            bool isPeak = true;
+            for (int j = std::max (0, n - aPeak); j <= std::min (NA - 1, n + aPeak) && isPeak; ++j)
+                if (act[(size_t) j] > v || (act[(size_t) j] == v && j < n)) isPeak = false;
+            if (! isPeak) continue;
+            std::vector<float> win;
+            for (int j = std::max (0, n - aMed); j <= std::min (NA - 1, n + aMed); ++j) win.push_back (act[(size_t) j]);
+            if (v < 2.0f * median (win)) continue;
+
+            const juce::int64 approx = (juce::int64) n * actHop;
+            if (approx > len - (juce::int64) (0.012 * sr)) break;
+            const int mf = std::min (N - 1, (int) (approx / hop));
+            float after = 0;
+            for (int j = mf; j <= std::min (N - 1, mf + (int) std::lround (40 * framesPerMs)); ++j)
+                after = std::max (after, frameEnergy[(size_t) j]);
+            if (10.0f * std::log10 (after / maxFrameEnergy + 1e-12f) < silenceDb) continue;
+
+            const juce::int64 pos = refineOnset (x, len, approx - actFft / 2, approx + actFft / 4);
+            if (pos > len - (juce::int64) (0.012 * sr)) continue;
+            if (! onsets.empty() && pos - onsets.back() < minGap) continue;
+            onsets.push_back (pos);
+        }
+    }
+    else
     for (int n = 0; n < N && (int) onsets.size() < maxHits; ++n)
     {
         const float f = flux[(size_t) n];
@@ -755,6 +795,19 @@ Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const Analysi
         else
             cat = "Percusion";
 
+        // cada stem solo puede tener ciertos tipos de sonido
+        auto isAny = [&] (std::initializer_list<const char*> l) { for (auto* c : l) if (cat == c) return true; return false; };
+        if (stem == stemKick && isAny ({ "Hi-Hat cerrado", "Hi-Hat abierto", "Platillo", "Shaker", "Snare", "Clap", "Rim / Clave" }))
+            cat = domHz < 160 ? "Kick" : "Tom";
+        else if (stem == stemHats && ! isAny ({ "Hi-Hat cerrado", "Hi-Hat abierto", "Platillo", "Shaker" }))
+            cat = decay < 100 ? "Hi-Hat cerrado" : decay < 400 ? "Hi-Hat abierto" : "Platillo";
+        else if (stem == stemSnare && isAny ({ "Kick", "808" }))
+            cat = "Tom";
+        else if ((stem == stemSnare || stem == stemPerc) && isAny ({ "Hi-Hat cerrado", "Hi-Hat abierto", "Platillo" }))
+            cat = "Percusion";
+        else if (stem == stemPerc && isAny ({ "Kick", "808" }))
+            cat = "Tom";
+
         desc.push_back ({ cat, decay, centroidHz, (float) low, (float) (lowMid + mid), (float) high });
     }
 
@@ -781,6 +834,7 @@ Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const Analysi
         const int nth = ++seen[d.category];
         s.label = total[d.category] > 1 ? d.category + " " + juce::String (nth) : d.category;
         s.decayMs = d.decayMs; s.lowFrac = d.low; s.midFrac = d.mid; s.highFrac = d.high;
+        s.centroidHz = d.centroid; s.stem = stem;
     }
 
     std::vector<float> maxStrength (out.sounds.size(), 1e-12f);
@@ -795,9 +849,123 @@ Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const Analysi
         hit.position = r.pos;
         hit.sound = finalIndex[(size_t) soundOf[(size_t) r.cluster]];
         hit.gain = juce::jlimit (0.05f, 1.0f, r.strength / maxStrength[(size_t) hit.sound]);
+        hit.level = r.strength;
         out.hits.push_back (hit);
     }
     std::stable_sort (out.hits.begin(), out.hits.end(), [] (const Hit& a, const Hit& b) { return a.position < b.position; });
+    updateCounts (out);
+    return out;
+}
+
+Analysis analyse (const juce::AudioBuffer<float>& mono, double sr, const AnalysisSettings& settings,
+                  std::function<bool()> shouldExit)
+{
+    if (! settings.separateStems)
+        return analyseCore (mono, sr, settings, shouldExit, nullptr, 0, 0, -1);
+
+    auto st = separate (mono, sr, true, shouldExit);
+    if (shouldExit && shouldExit()) return {};
+    if (! st.valid()) return analyseCore (mono, sr, settings, shouldExit, nullptr, 0, 0, -1);
+
+    // cada stem se analiza por separado: sus golpes ya no tienen otros sonidos encima
+    AnalysisSettings perStem = settings;
+    perStem.splitSimultaneous = false;
+    Analysis out;
+    out.sampleRate = sr;
+    out.length = mono.getNumSamples();
+    for (int s = 0; s < stemRest; ++s)
+    {
+        auto part = analyseCore (st.audio[(size_t) s], sr, perStem, shouldExit, &st.activation[(size_t) s], st.hop, st.fftSize, s);
+        if (shouldExit && shouldExit()) return {};
+        const int offset = (int) out.sounds.size();
+        for (auto& so : part.sounds) out.sounds.push_back (so);
+        for (auto h : part.hits) { h.sound += offset; out.hits.push_back (h); }
+    }
+
+    // orden global de casillas y nombres numerados (Kick 1, Kick 2...)
+    std::vector<int> order (out.sounds.size());
+    std::iota (order.begin(), order.end(), 0);
+    std::stable_sort (order.begin(), order.end(), [&] (int p, int q)
+    {
+        const int cp = categoryOrder().indexOf (out.sounds[(size_t) p].category), cq = categoryOrder().indexOf (out.sounds[(size_t) q].category);
+        if (cp != cq) return cp < cq;
+        return out.sounds[(size_t) p].centroidHz < out.sounds[(size_t) q].centroidHz;
+    });
+    std::vector<int> newIndex (order.size());
+    std::vector<Sound> sorted;
+    for (size_t i = 0; i < order.size(); ++i) { newIndex[(size_t) order[i]] = (int) i; sorted.push_back (out.sounds[(size_t) order[i]]); }
+    out.sounds = std::move (sorted);
+    std::map<juce::String, int> seen, total;
+    for (auto& so : out.sounds) total[so.category]++;
+    for (auto& so : out.sounds)
+        so.label = total[so.category] > 1 ? so.category + " " + juce::String (++seen[so.category]) : so.category;
+    for (auto& h : out.hits) h.sound = newIndex[(size_t) h.sound];
+    std::stable_sort (out.hits.begin(), out.hits.end(), [] (const Hit& a, const Hit& b) { return a.position < b.position; });
+
+    // fugas entre stems: un golpe debil que coincide con un golpe fuerte de otro stem
+    // (p.ej. el cuerpo grave del snare que se cuela en el stem del kick) se descarta
+    const auto tol = (juce::int64) (0.010 * sr);
+    {
+        // nivel tipico de referencia: el mayor entre el del propio sonido y el de todo su stem
+        // (un sonido con un solo golpe que en realidad es fuga no se compara solo consigo mismo)
+        std::vector<float> medLevel (out.sounds.size(), 0.0f);
+        std::map<int, std::vector<float>> stemLevels;
+        for (auto& h : out.hits) stemLevels[out.sounds[(size_t) h.sound].stem].push_back (h.level);
+        for (size_t so = 0; so < out.sounds.size(); ++so)
+        {
+            std::vector<float> lv;
+            for (auto& h : out.hits) if (h.sound == (int) so) lv.push_back (h.level);
+            medLevel[so] = std::max (median (lv), 0.5f * median (stemLevels[out.sounds[so].stem]));
+        }
+        std::vector<bool> drop (out.hits.size(), false);
+        for (size_t i = 0; i < out.hits.size(); ++i)
+        {
+            const auto& h = out.hits[i];
+            const float rel = h.level / (medLevel[(size_t) h.sound] + 1e-20f);
+            DBG_C ("fuga? %.3f s %s rel=%.2f\n", h.position / sr, out.sounds[(size_t) h.sound].category.toRawUTF8(), rel);
+            if (rel >= 0.6f) continue;
+            const int stemH = out.sounds[(size_t) h.sound].stem;
+            for (size_t j = 0; j < out.hits.size(); ++j)
+            {
+                const auto& g = out.hits[j];
+                if (j == i || std::abs (g.position - h.position) > tol) continue;
+                const int stemG = out.sounds[(size_t) g.sound].stem;
+                if (stemG == stemH) continue;
+                // solo hay fugas entre stems con frecuencias cercanas
+                float maxRel = 0.0f;
+                auto pair = [&] (int a, int b) { return (stemG == a && stemH == b) || (stemG == b && stemH == a); };
+                if (pair (stemKick, stemPerc) || pair (stemKick, stemSnare) || pair (stemSnare, stemPerc)) maxRel = 0.6f;
+                else if (pair (stemSnare, stemHats)) maxRel = 0.35f;
+                if (rel >= maxRel) continue;
+                const float relG = g.level / (medLevel[(size_t) g.sound] + 1e-20f);
+                if (relG >= 0.6f && relG > rel * 1.5f) { drop[i] = true; break; }
+            }
+        }
+        std::vector<Hit> kept;
+        for (size_t i = 0; i < out.hits.size(); ++i) if (! drop[i]) kept.push_back (out.hits[i]);
+        out.hits = std::move (kept);
+        // los sonidos que se quedaron sin golpes desaparecen
+        std::vector<int> cnt (out.sounds.size(), 0), remap (out.sounds.size(), -1);
+        for (auto& h : out.hits) cnt[(size_t) h.sound]++;
+        std::vector<Sound> keptSounds;
+        for (size_t so = 0; so < out.sounds.size(); ++so)
+            if (cnt[so] > 0) { remap[so] = (int) keptSounds.size(); keptSounds.push_back (out.sounds[so]); }
+        out.sounds = std::move (keptSounds);
+        for (auto& h : out.hits) h.sound = remap[(size_t) h.sound];
+        seen.clear(); total.clear();
+        for (auto& so : out.sounds) total[so.category]++;
+        for (auto& so : out.sounds)
+            so.label = total[so.category] > 1 ? so.category + " " + juce::String (++seen[so.category]) : so.category;
+    }
+
+    // golpes que suenan a la vez en distintos stems
+    for (size_t i = 0; i < out.hits.size(); ++i)
+        if ((i > 0 && out.hits[i].position - out.hits[i - 1].position <= tol)
+            || (i + 1 < out.hits.size() && out.hits[i + 1].position - out.hits[i].position <= tol))
+            out.combinedHits++;
+    out.combinedHits /= 2;
+
+    out.stems = std::move (st.audio);
     updateCounts (out);
     return out;
 }

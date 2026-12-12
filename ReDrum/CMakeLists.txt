@@ -28,6 +28,7 @@ juce_add_plugin(ReDrum
 
 target_sources(ReDrum PRIVATE
     Source/Analyzer.cpp
+    Source/Separator.cpp
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp)
 
@@ -45,14 +46,14 @@ target_link_libraries(ReDrum
 
 if(REDRUM_TESTS)
     juce_add_console_app(AnalyzerTest PRODUCT_NAME "AnalyzerTest")
-    target_sources(AnalyzerTest PRIVATE Tests/AnalyzerTest.cpp Source/Analyzer.cpp)
+    target_sources(AnalyzerTest PRIVATE Tests/AnalyzerTest.cpp Source/Analyzer.cpp Source/Separator.cpp)
     target_compile_definitions(AnalyzerTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
     target_link_libraries(AnalyzerTest
         PRIVATE juce::juce_audio_formats juce::juce_dsp
         PUBLIC juce::juce_recommended_config_flags)
 
     juce_add_gui_app(PluginTest PRODUCT_NAME "PluginTest")
-    target_sources(PluginTest PRIVATE Tests/PluginTest.cpp Source/Analyzer.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
+    target_sources(PluginTest PRIVATE Tests/PluginTest.cpp Source/Analyzer.cpp Source/Separator.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
     target_compile_definitions(PluginTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1
         JucePlugin_Name="ReDrum" JUCE_MODAL_LOOPS_PERMITTED=1)
     target_link_libraries(PluginTest

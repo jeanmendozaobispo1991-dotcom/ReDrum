@@ -20,8 +20,10 @@ jobs:
         run: |
           cmake -S ReDrum -B build -DCMAKE_BUILD_TYPE=Release -DREDRUM_COPY=OFF -DREDRUM_TESTS=ON
           cmake --build build --config Release --target AnalyzerTest --parallel
-      - name: Ejecutar prueba
+      - name: Ejecutar prueba (loop de bateria)
         run: ./build/AnalyzerTest_artefacts/Release/AnalyzerTest
+      - name: Ejecutar prueba dificil (bateria con bajo y acordes)
+        run: REDRUM_HARD=1 ./build/AnalyzerTest_artefacts/Release/AnalyzerTest
 
   build:
     strategy:

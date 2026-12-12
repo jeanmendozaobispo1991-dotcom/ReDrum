@@ -2,6 +2,7 @@
 //  - Sin argumentos: genera un loop sintetico degradado con golpes conocidos y mide el resultado.
 //  - Con un archivo:  AnalyzerTest loop.wav [salida.wav]  muestra lo que detecta.
 #include "../Source/Analyzer.h"
+#include "../Source/Separator.h"
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <random>
 #include <map>
@@ -110,6 +111,32 @@ int syntheticTest (float sep)
             loop.getWritePointer (0)[(h.pos + i) % len] += src.getSample (0, i) * h.vel;
     }
 
+    // modo dificil: bajo sostenido y acordes debajo de la bateria (como un loop sacado de una cancion)
+    if (std::getenv ("REDRUM_HARD") != nullptr)
+    {
+        const double notes[] = { 55.0, 55.0, 65.41, 49.0, 55.0, 73.42, 65.41, 49.0 };
+        const double chord[][3] = { { 220.0, 261.6, 329.6 }, { 196.0, 246.9, 293.7 } };
+        for (int i = 0; i < len; ++i)
+        {
+            const double t = i / sr;
+            const int beat = (int) (t / (sixteenth * 4));
+            const double tb = t - beat * sixteenth * 4;
+            const double f = notes[beat % 8];
+            // bajo: ataque suave, sostenido
+            const double env = std::min (1.0, tb / 0.02) * (0.6 + 0.4 * std::exp (-tb * 3));
+            float v = (float) (0.45 * env * (std::sin (2 * juce::MathConstants<double>::pi * f * t)
+                                             + 0.3 * std::sin (2 * juce::MathConstants<double>::pi * 2 * f * t)));
+            // pad de acordes (cambia cada compas)
+            const auto& ch = chord[(int) (t / (sixteenth * 16)) % 2];
+            for (double cf : ch)
+            {
+                const double ph = std::fmod (cf * t, 1.0);
+                v += (float) (0.06 * (2.0 * ph - 1.0) * (0.8 + 0.2 * std::sin (t * 3)));
+            }
+            loop.getWritePointer (0)[i] += v;
+        }
+    }
+
     // degradar: filtro a 9 kHz, saturacion, 8 bits, ruido, como un audio de mala calidad
     OnePole lpa, lpb; lpa.a = lpb.a = coef (9000, sr);
     for (int i = 0; i < len; ++i)
@@ -188,8 +215,42 @@ int syntheticTest (float sep)
 }
 } // namespace
 
+void writeWav (const juce::File& f, const juce::AudioBuffer<float>& b, double sr)
+{
+    f.deleteFile();
+    juce::WavAudioFormat wav;
+    std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (new juce::FileOutputStream (f), sr, (unsigned) b.getNumChannels(), 24, {}, 0));
+    if (w) w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+}
+
 int main (int argc, char** argv)
 {
+    if (argc >= 3 && juce::String (argv[1]) == "--stems")
+    {
+        juce::AudioFormatManager fm; fm.registerBasicFormats();
+        std::unique_ptr<juce::AudioFormatReader> r (fm.createReaderFor (juce::File (argv[2])));
+        if (! r) return 1;
+        juce::AudioBuffer<float> buf ((int) r->numChannels, (int) r->lengthInSamples);
+        r->read (&buf, 0, buf.getNumSamples(), 0, true, true);
+        juce::AudioBuffer<float> mono (1, buf.getNumSamples());
+        mono.clear();
+        for (int ch = 0; ch < buf.getNumChannels(); ++ch) mono.addFrom (0, 0, buf, ch, 0, buf.getNumSamples(), 1.0f / buf.getNumChannels());
+        const auto t0 = juce::Time::getMillisecondCounterHiRes();
+        auto st = separate (mono, r->sampleRate, true);
+        std::printf ("separacion: %.0f ms\n", juce::Time::getMillisecondCounterHiRes() - t0);
+        juce::AudioBuffer<float> sum (1, mono.getNumSamples()); sum.clear();
+        const char* names[] = { "kick", "snare", "hats", "resto" };
+        for (int s = 0; s < numStems; ++s)
+        {
+            sum.addFrom (0, 0, st.audio[(size_t) s], 0, 0, mono.getNumSamples());
+            std::printf ("  stem %-6s rms %.4f\n", names[s], st.audio[(size_t) s].getRMSLevel (0, 0, mono.getNumSamples()));
+            writeWav (juce::File::getCurrentWorkingDirectory().getChildFile (juce::String ("stem_") + names[s] + ".wav"), st.audio[(size_t) s], r->sampleRate);
+        }
+        sum.addFrom (0, 0, mono, 0, 0, mono.getNumSamples(), -1.0f);
+        std::printf ("error de reconstruccion (rms): %.6f  vs senal %.4f\n", sum.getRMSLevel (0, 0, sum.getNumSamples()), mono.getRMSLevel (0, 0, mono.getNumSamples()));
+        return 0;
+    }
+
     if (argc < 2 || juce::String (argv[1]).startsWith ("--sep"))
     {
         float sep = 0.4f;
