@@ -1,105 +1,88 @@
 # ReDrum
 
-Plugin VST3 que **reconoce los sonidos de un loop de percusión de mala calidad** y lo **rearma con tus propios samples**, respetando el ritmo y la fuerza de cada golpe.
+Plugin VST3 que **rehace un loop de percusión de mala calidad con tus samples**, usando el loop original como guía:
+mismo ritmo, mismo swing y misma dinámica, pero con el sonido limpio de tus samples.
 
 ![Interfaz](docs/captura.png)
 
-## Qué hace
+## Cómo se usa
 
-1. Cargas un loop de percusión (WAV, MP3, FLAC, AIFF u OGG; hasta 1 minuto).
-2. **Separa el loop en stems**: Kick, Snare/Clap, Hi-Hats/Platillos, Percusión (congas, toms) y Resto (bajo, melodías).
-3. Analiza cada stem por separado y te dice **cuántos sonidos distintos tiene** y en cuántos golpes:
-   *"Se detectaron 6 sonidos distintos en 26 golpes"*.
-4. Crea **una casilla por cada sonido**, con un nombre según cómo suena:
-   Kick, 808, Snare, Clap, Rim / Clave, Hi-Hat cerrado, Hi-Hat abierto, Platillo, Tom, Conga / Bongo, Shaker o Percusión.
-   Si el nombre no es correcto, lo cambias en la lista desplegable.
-5. En cada casilla puedes **oír el sonido original** y **cargar tu sample** de buena calidad (arrastrándolo o con un clic).
-6. El plugin genera el loop nuevo: cada golpe se reemplaza por tu sample, en el mismo momento y con la misma fuerza.
-7. Exportas el resultado como **WAV** o como **MIDI** (una nota por sonido, con velocidad), o lo **arrastras directo a tu DAW**.
+1. **Cargar loop**: el loop de percusión de mala calidad (WAV, MP3, FLAC, AIFF u OGG; hasta 1 minuto).
+2. **Agregar samples**: tus samples (kick, congas, güiro…), sueltos o una carpeta entera. También puedes arrastrarlos
+   a la ventana. Si sueltas un archivo sobre la forma de onda, se usa como loop.
+3. **Rehacer**: el plugin hace todo solo y en unos segundos tienes el loop nuevo.
 
-### Separador de stems
-Antes de reconocer los golpes, el plugin separa el loop en 5 stems. Así cada golpe se analiza **sin lo que suena encima**
-(el bajo, la melodía o el hi-hat que cae junto al kick), y un mismo kick ya no aparece como 3 kicks distintos.
-- **Oír stems**: escucha cada stem para ver qué quedó en cada uno (clic otra vez para detener).
-- **Exportar stems**: guarda los 5 stems como WAV en la carpeta que elijas.
-- Si un loop se analiza mejor sin separar, apaga **Separar stems**; entonces se activa **Golpes dobles**, que intenta
-  separar los sonidos simultáneos de otra forma.
+Además trae una **biblioteca de percusión incluida** (congas, quinto, tumba, bongós y güiro, libre de derechos) para
+completar los sonidos que no tengas. Se puede desactivar.
 
-### Reconocimiento por repetición (tipo Melodyne)
-En un loop los sonidos se repiten: el mismo kick suena muchas veces, y solo cambia que a veces trae una conga o un
-hi-hat encima. Con **Por repetición** activado, el plugin aprende la "huella" de cada sonido a partir de lo que tienen
-en común sus repeticiones (primero los sonidos que aparecen solos, y luego los resta de los demás, como pelar capas).
-Después vuelve a explicar cada golpe del loop con esas huellas, así un golpe que es kick + hi-hat queda como los dos.
+## Qué hace al presionar "Rehacer"
 
-### Vista por sonidos y corrección a mano
-Debajo de la forma de onda hay una fila por sonido y un bloque por golpe (más alto = más fuerte). Los golpes que
-suenan a la vez quedan alineados uno encima del otro.
-- **Clic en un bloque**: escuchar ese sonido.
-- **Arrastrar un bloque** a otra fila: cambiarlo de sonido. De lado: moverlo en el tiempo.
-- **Doble clic en un espacio vacío** de una fila: agregar un golpe de ese sonido.
-- **Clic derecho** o tecla **Supr**: borrar el golpe (o cambiarlo de sonido desde el menú).
-- En la forma de onda de arriba también puedes hacer clic en los puntos de color o en un espacio vacío.
+1. **Encuentra cada golpe** del loop con su momento exacto (swing incluido).
+2. **Busca cada sample dentro del loop** (también afinado ±4 semitonos), aunque suenen otros encima, y elige en cada
+   golpe el sample y la forma de tocar que más se parecen (abierto, apagado, etc.).
+3. **Adapta cada sample** al sonido del original: lo afina, le aplica un EQ automático, usa la capa de fuerza adecuada
+   (suave / medio / fuerte) y va alternando tomas para que suene orgánico.
+4. **Arma el loop nuevo**: cada sample se alinea con el ataque del original y cada tambor corta el sonido anterior,
+   como un percusionista real.
+5. **Te avisa si faltan samples**: compara el resultado con el original y marca los golpes donde a tus samples les
+   falta algo (por ejemplo "1,66 s: medios, ~830 Hz"). Con **Oír lo que falta** escuchas esos golpes del original para
+   saber qué sample buscar.
 
-### Controles
-| Control | Para qué sirve |
-|---|---|
-| Sensibilidad de golpes | Más alto detecta también los golpes suaves (ghost notes). Si aparecen golpes falsos, bájala. |
-| Separación de sonidos | Más alto separa en más sonidos distintos; más bajo junta los parecidos. Si un mismo kick sale en dos casillas, bájala. |
-| Separar stems | Separa el loop en stems antes de analizar (recomendado). |
-| Por repetición | Reconoce cada golpe con la huella aprendida de las repeticiones de cada sonido (recomendado). |
-| Golpes dobles | Solo sin stems: intenta separar sonidos simultáneos (kick + hi-hat). |
-| Original / Nuevo | Compara el loop original con el rehecho. |
-| Seguir al DAW | Cuando el DAW reproduce, el loop suena sincronizado con la línea de tiempo. |
-| Dinámica | Respeta la fuerza de cada golpe. Apágalo para que todos suenen igual. |
-| Colas al inicio | Las colas que pasan del final suenan al inicio, para que el loop se repita sin cortes. |
-| BPM (MIDI) | Tempo para el archivo MIDI. Toma el del DAW o lo calcula a partir de la duración del loop. |
+## Revisar y corregir
 
-El proyecto del DAW guarda el loop, las casillas, tus samples y los golpes que corregiste (se guardan las rutas de los archivos, así que no los muevas de carpeta).
+- **Original / Nuevo**: compara los dos.
+- **Vista por sonidos**: una fila por sonido y un bloque por golpe (más alto = más fuerte). Clic = escuchar,
+  arrastrar = cambiar de sonido o de lugar, doble clic en un espacio vacío = agregar, clic derecho o Supr = borrar.
+- **Filas de abajo**: de qué sample sale cada sonido, cuántos golpes tiene, escuchar el original o el sample adaptado,
+  y volumen.
+- **Dinámica**: respeta la fuerza de cada golpe. **Cortar sonido anterior**: un golpe apaga lo que seguía sonando en
+  el mismo tambor.
+- **Exportar WAV / MIDI** o **arrastrar** el resultado directo al DAW.
 
-## Cómo se instala (Windows)
+El proyecto del DAW guarda el loop, tus samples (las rutas), los volúmenes y los golpes que corregiste.
 
-1. Entra a la pestaña **Actions** de este repositorio y abre la última compilación en verde.
-2. Descarga el artefacto **ReDrum-Windows-VST3** y descomprímelo.
-3. Copia la carpeta `ReDrum.vst3` en `C:\Program Files\Common Files\VST3\`.
-4. En tu DAW, vuelve a escanear los plugins. ReDrum aparece como efecto (categoría Tools).
+## Instalar (Windows)
 
-También está **ReDrum-Windows-Standalone**, una versión que funciona sin DAW.
+1. Pestaña **Actions** de este repositorio → última compilación en verde.
+2. Descarga **ReDrum-Windows-VST3** y descomprímelo.
+3. Copia `ReDrum.vst3` en `C:\Program Files\Common Files\VST3\` y vuelve a escanear plugins en tu DAW.
+
+También está **ReDrum-Windows-Standalone** para usarlo sin DAW.
 
 ## Cómo funciona por dentro
 
-No usa una red neuronal ni internet; todo se calcula en tu PC en uno o dos segundos:
+Todo se calcula en tu PC, sin internet ni redes neuronales:
 
-0. **Separación de stems**: primero separa lo sostenido (bajo, acordes) de lo percusivo con filtros de mediana.
-   Después divide la percusión con **NMFD** (factorización no negativa convolutiva, aprendizaje no supervisado):
-   parte de 4 plantillas (kick, snare, hi-hat, percusión tonal) que se adaptan a cómo suena tu loop, y reconstruye
-   cada stem con máscaras de Wiener. Los golpes se detectan en las activaciones de cada stem, y se descartan las
-   fugas (un golpe débil en un stem que coincide con uno fuerte en otro stem cercano en frecuencia).
-0b. **Reconocimiento por repetición**: con los golpes que encontraron los stems, aprende una plantilla
-   tiempo-frecuencia (~150 ms) por sonido usando un percentil bajo entre sus repeticiones, restando antes los
-   sonidos ya conocidos que suenan a la vez. Luego hace NMFD con esas plantillas fijas (más 2 componentes libres para
-   bajo y ruido) sobre todo el loop, y toma los picos de cada activación como golpes de ese sonido.
-1. **Detección de golpes**: flujo espectral sobre un espectrograma en escala mel, con umbral adaptativo (sin stems). Luego ubica el inicio exacto de cada ataque (precisión menor a 1 ms).
-2. **Huella de cada golpe**: espectro en 4 tramos de tiempo (0 a 120 ms), restando lo que ya sonaba antes del golpe (colas de otros sonidos).
-3. **Agrupamiento**: agrupamiento jerárquico (aprendizaje no supervisado). Golpes parecidos se juntan y **el número de sonidos sale solo**.
-4. **Golpes dobles**: revisa golpe por golpe si encima del sonido principal hay otro sonido conocido.
-5. **Nombre**: reparte la energía en graves, medios y agudos, mide la caída y cuánto ruido tiene el sonido para decidir si es kick, snare, hi-hat, etc.
+- **Ataques**: flujo espectral y búsqueda del inicio exacto en bloques de 32 muestras (~0,4 ms).
+- **Reconocimiento con tus samples**: cada articulación, en 9 afinaciones, es una plantilla tiempo-frecuencia de
+  250 ms en 160 bandas. El loop se explica como suma de plantillas desplazadas en el tiempo (**NMFD**, factorización
+  no negativa convolutiva) con 2 componentes libres para lo que no es ningún sample. Una segunda pasada usa solo las
+  afinaciones elegidas; los picos de cada activación son los golpes de ese sonido.
+- **Adaptación**: EQ por bandas a partir de lo que el loop atribuye a cada sample (máximo ±12 dB), afinación por
+  remuestreo, capas de fuerza y tomas alternadas.
+- **Alineación**: por correlación de las subidas de energía en la banda de cada instrumento (±30 ms).
+- **Faltantes**: energía nueva de cada golpe en graves, medios y agudos, original vs. resultado (≥ 8 dB de diferencia
+  en una zona con al menos 25 % de la energía).
 
-## Compilar desde el código
+## Biblioteca incluida
 
-Necesitas CMake 3.22 o más nuevo y Visual Studio 2022 (Windows), Xcode (Mac) o GCC/Clang (Linux). JUCE 8 se descarga solo.
+Los sonidos de `ReDrum/Library` vienen de la **Versilian Community Sample Library** (CC0, dominio público).
+Ver `ReDrum/Library/README.md`.
+
+## Compilar y probar
+
+Necesitas CMake 3.22+ y Visual Studio 2022 (Windows), Xcode (Mac) o GCC/Clang (Linux). JUCE 8 se descarga solo.
 
 ```
 cmake -S ReDrum -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release --target ReDrum_VST3
 ```
 
-Prueba del analizador (crea un loop sintético degradado y comprueba lo que detecta):
+Pruebas:
 
 ```
 cmake -S ReDrum -B build -DREDRUM_TESTS=ON
-cmake --build build --config Release --target AnalyzerTest
-./build/AnalyzerTest_artefacts/Release/AnalyzerTest            # prueba sintética
-REDRUM_HARD=1 ./build/AnalyzerTest_artefacts/Release/AnalyzerTest  # con bajo y acordes debajo
-./build/AnalyzerTest_artefacts/Release/AnalyzerTest mi_loop.wav  # ver qué detecta en tu loop
-./build/AnalyzerTest_artefacts/Release/AnalyzerTest --stems mi_loop.wav  # guardar los stems de tu loop
+cmake --build build --config Release --target RebuildTest
+./build/RebuildTest_artefacts/Release/RebuildTest --sintetico ReDrum/Library          # loop con golpes conocidos
+./build/RebuildTest_artefacts/Release/RebuildTest mi_loop.wav salida.wav mis_samples/ ReDrum/Library
 ```

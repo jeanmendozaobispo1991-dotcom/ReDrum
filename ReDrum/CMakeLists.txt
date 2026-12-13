@@ -26,9 +26,14 @@ juce_add_plugin(ReDrum
     COPY_PLUGIN_AFTER_BUILD ${REDRUM_COPY}
     VST3_CATEGORIES Fx Tools)
 
+# biblioteca de percusion incluida (VCSL, CC0)
+file(GLOB REDRUM_LIBRARY_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/Library/*.flac")
+juce_add_binary_data(ReDrumLibrary NAMESPACE ReDrumLibrary HEADER_NAME ReDrumLibrary.h SOURCES ${REDRUM_LIBRARY_FILES})
+
 target_sources(ReDrum PRIVATE
     Source/Analyzer.cpp
     Source/Separator.cpp
+    Source/Rebuilder.cpp
     Source/PluginProcessor.cpp
     Source/PluginEditor.cpp)
 
@@ -41,7 +46,7 @@ target_compile_definitions(ReDrum PUBLIC
 target_compile_options(ReDrum PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
 
 target_link_libraries(ReDrum
-    PRIVATE juce::juce_audio_utils juce::juce_dsp
+    PRIVATE ReDrumLibrary juce::juce_audio_utils juce::juce_dsp
     PUBLIC juce::juce_recommended_config_flags)
 
 if(REDRUM_TESTS)
@@ -52,11 +57,18 @@ if(REDRUM_TESTS)
         PRIVATE juce::juce_audio_formats juce::juce_dsp
         PUBLIC juce::juce_recommended_config_flags)
 
+    juce_add_console_app(RebuildTest PRODUCT_NAME "RebuildTest")
+    target_sources(RebuildTest PRIVATE Tests/RebuildTest.cpp Source/Rebuilder.cpp)
+    target_compile_definitions(RebuildTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0)
+    target_link_libraries(RebuildTest
+        PRIVATE juce::juce_audio_formats juce::juce_dsp
+        PUBLIC juce::juce_recommended_config_flags)
+
     juce_add_gui_app(PluginTest PRODUCT_NAME "PluginTest")
-    target_sources(PluginTest PRIVATE Tests/PluginTest.cpp Source/Analyzer.cpp Source/Separator.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
+    target_sources(PluginTest PRIVATE Tests/PluginTest.cpp Source/Analyzer.cpp Source/Separator.cpp Source/Rebuilder.cpp Source/PluginProcessor.cpp Source/PluginEditor.cpp)
     target_compile_definitions(PluginTest PRIVATE JUCE_WEB_BROWSER=0 JUCE_USE_CURL=0 JUCE_USE_MP3AUDIOFORMAT=1
         JucePlugin_Name="ReDrum" JUCE_MODAL_LOOPS_PERMITTED=1)
     target_link_libraries(PluginTest
-        PRIVATE juce::juce_audio_utils juce::juce_dsp
+        PRIVATE ReDrumLibrary juce::juce_audio_utils juce::juce_dsp
         PUBLIC juce::juce_recommended_config_flags)
 endif()

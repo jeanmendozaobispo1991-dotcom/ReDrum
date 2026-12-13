@@ -117,7 +117,7 @@ void WaveformView::paint (juce::Graphics& g)
     {
         g.setColour (dimText);
         g.setFont (juce::FontOptions (17.0f));
-        g.drawFittedText (tr ("Arrastra aquí tu loop de percusión (WAV, MP3, FLAC, AIFF, OGG)\no usa el botón \"Cargar loop\""),
+        g.drawFittedText (tr ("Arrastra aquí tu loop de percusión (WAV, MP3, FLAC, AIFF, OGG)\no usa el botón \"1. Cargar loop\""),
                           laneOrig.toNearestInt(), juce::Justification::centred, 2);
         return;
     }
@@ -127,7 +127,7 @@ void WaveformView::paint (juce::Graphics& g)
 
     g.setColour (dimText);
     g.drawText ("ORIGINAL", laneOrig.reduced (8, 4).toNearestInt(), juce::Justification::bottomLeft);
-    g.drawText (proc.hasRendered() ? "NUEVO (con tus samples)" : tr ("NUEVO: carga tus samples en las casillas de abajo"),
+    g.drawText (proc.hasRendered() ? "NUEVO (con tus samples)" : tr ("NUEVO: agrega tus samples y presiona Rehacer"),
                 laneNew.reduced (8, 4).toNearestInt(), juce::Justification::bottomLeft);
 
     const auto& a = proc.getAnalysis();
@@ -470,42 +470,27 @@ bool LanesView::keyPressed (const juce::KeyPress& k)
 }
 
 // ---------------------------------------------------------------------------
-SlotRow::SlotRow (ReDrumProcessor& p, int i, std::function<void (const juce::String&)> onMessage)
-    : proc (p), index (i), message (std::move (onMessage))
+InstrumentRow::InstrumentRow (ReDrumProcessor& p, int i) : proc (p), index (i)
 {
-    name.setEditableText (true);
-    name.addItemList (redrum::categoryNames(), 1);
-    name.onChange = [this]
-    {
-        auto t = name.getText().trim();
-        if (t.isNotEmpty() && t != proc.slots[(size_t) index].label) proc.setSlotLabel (index, t);
-    };
+    name.setFont (juce::FontOptions (15.0f, juce::Font::bold));
+    name.setColour (juce::Label::textColourId, textCol);
     addAndMakeVisible (name);
-
-    count.setColour (juce::Label::textColourId, dimText);
-    count.setJustificationType (juce::Justification::centred);
-    addAndMakeVisible (count);
+    info.setFont (juce::FontOptions (12.0f));
+    info.setColour (juce::Label::textColourId, dimText);
+    addAndMakeVisible (info);
 
     playOrig.setButtonText (tr ("Oír original"));
-    playOrig.setTooltip ("Escucha un golpe de este sonido tal como suena en el loop");
+    playOrig.setTooltip ("Escucha un golpe de este sonido tal como suena en tu loop");
     playOrig.onClick = [this] { proc.auditionOriginal (index); };
     addAndMakeVisible (playOrig);
 
-    sampleButton.onClick = [this] { chooseFile(); };
-    sampleButton.setTooltip ("Haz clic para elegir tu sample o arrastralo aqui");
-    addAndMakeVisible (sampleButton);
-
-    playMine.setButtonText (tr ("Oír tuyo"));
+    playMine.setButtonText (tr ("Oír sample"));
+    playMine.setTooltip (tr ("Escucha el sample que lo reemplaza, ya afinado y ecualizado"));
     playMine.onClick = [this] { proc.auditionSample (index); };
     addAndMakeVisible (playMine);
 
-    clear.setButtonText ("X");
-    clear.setTooltip ("Quitar el sample de esta casilla");
-    clear.onClick = [this] { proc.clearSlotSample (index); };
-    addAndMakeVisible (clear);
-
     volume.setSliderStyle (juce::Slider::LinearHorizontal);
-    volume.setTextBoxStyle (juce::Slider::TextBoxRight, false, 52, 18);
+    volume.setTextBoxStyle (juce::Slider::TextBoxRight, false, 56, 18);
     volume.setRange (-24.0, 12.0, 0.1);
     volume.setTextValueSuffix (" dB");
     volume.setDoubleClickReturnValue (true, 0.0);
@@ -515,76 +500,42 @@ SlotRow::SlotRow (ReDrumProcessor& p, int i, std::function<void (const juce::Str
     refresh();
 }
 
-void SlotRow::refresh()
+void InstrumentRow::refresh()
 {
     if (index >= (int) proc.slots.size()) return;
     const auto& s = proc.slots[(size_t) index];
     name.setText (s.label, juce::dontSendNotification);
     const int n = index < (int) proc.getAnalysis().sounds.size() ? proc.getAnalysis().sounds[(size_t) index].count : 0;
-    count.setText (juce::String (n) + (n == 1 ? " golpe" : " golpes"), juce::dontSendNotification);
-    sampleButton.setButtonText (s.hasSample() ? s.file.getFileName() : tr ("+ Arrastra tu sample aquí o haz clic"));
-    sampleButton.setColour (juce::TextButton::buttonColourId, s.hasSample() ? slotColour (index).withAlpha (0.35f) : panel2);
-    playMine.setEnabled (s.hasSample());
-    clear.setEnabled (s.hasSample());
+    juce::String txt = juce::String (n) + (n == 1 ? " golpe" : " golpes") + "   ";
+    txt << (s.fromLibrary ? tr ("biblioteca: ") : tr ("tu sample: ")) << s.sampleName;
+    const auto& r = proc.getResult();
+    if (index < (int) r.insts.size() && r.insts[(size_t) index].semitones != 0)
+        txt << "   " << juce::String::formatted ("%+d", r.insts[(size_t) index].semitones) << " semitonos";
+    info.setText (txt, juce::dontSendNotification);
     volume.setValue (juce::Decibels::gainToDecibels (s.volume, -24.0f), juce::dontSendNotification);
     repaint();
 }
 
-void SlotRow::paint (juce::Graphics& g)
+void InstrumentRow::paint (juce::Graphics& g)
 {
     auto r = getLocalBounds().toFloat().reduced (2, 3);
-    g.setColour (dragOver ? panel2.brighter (0.15f) : panel);
+    g.setColour (panel);
     g.fillRoundedRectangle (r, 6);
     g.setColour (slotColour (index));
     g.fillRoundedRectangle (r.removeFromLeft (8), 3);
-    if (dragOver)
-    {
-        g.setColour (slotColour (index));
-        g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (2, 3), 6, 2);
-    }
 }
 
-void SlotRow::resized()
+void InstrumentRow::resized()
 {
-    auto r = getLocalBounds().reduced (16, 10);
-    name.setBounds (r.removeFromLeft (170));
-    r.removeFromLeft (6);
-    count.setBounds (r.removeFromLeft (80));
-    r.removeFromLeft (6);
-    playOrig.setBounds (r.removeFromLeft (92));
-    r.removeFromLeft (10);
-    clear.setBounds (r.removeFromRight (30));
-    r.removeFromRight (6);
-    volume.setBounds (r.removeFromRight (170));
-    r.removeFromRight (8);
-    playMine.setBounds (r.removeFromRight (82));
-    r.removeFromRight (6);
-    sampleButton.setBounds (r);
-}
-
-void SlotRow::filesDropped (const juce::StringArray& files, int, int)
-{
-    dragOver = false;
-    repaint();
-    if (files.isEmpty()) return;
-    juce::String err;
-    if (! proc.loadSlotSample (index, juce::File (files[0]), err)) message (err);
-}
-
-void SlotRow::chooseFile()
-{
-    chooser = std::make_unique<juce::FileChooser> ("Elige tu sample para " + proc.slots[(size_t) index].label,
-                                                   proc.slots[(size_t) index].file.existsAsFile() ? proc.slots[(size_t) index].file
-                                                                                                  : juce::File(),
-                                                   audioWildcard());
-    juce::Component::SafePointer<SlotRow> safe (this);
-    chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles,
-                          [safe] (const juce::FileChooser& fc)
-                          {
-                              if (safe == nullptr || fc.getResult() == juce::File()) return;
-                              juce::String err;
-                              if (! safe->proc.loadSlotSample (safe->index, fc.getResult(), err)) safe->message (err);
-                          });
+    auto r = getLocalBounds().reduced (16, 6);
+    auto right = r.removeFromRight (440);
+    volume.setBounds (right.removeFromRight (190).reduced (0, 8));
+    right.removeFromRight (10);
+    playMine.setBounds (right.removeFromRight (110).reduced (0, 6));
+    right.removeFromRight (6);
+    playOrig.setBounds (right.removeFromRight (110).reduced (0, 6));
+    name.setBounds (r.removeFromTop (r.getHeight() / 2 + 2));
+    info.setBounds (r);
 }
 
 // ---------------------------------------------------------------------------
@@ -622,98 +573,62 @@ ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
     laf.setColour (juce::ToggleButton::tickColourId, accent);
     setLookAndFeel (&laf);
 
-    loadLoopButton.setButtonText ("Cargar loop");
+    loadLoopButton.setButtonText ("1. Cargar loop");
     loadLoopButton.onClick = [this] { chooseLoop(); };
     addAndMakeVisible (loadLoopButton);
-
     loopName.setColour (juce::Label::textColourId, dimText);
     addAndMakeVisible (loopName);
 
-    auto setupSlider = [this] (juce::Slider& s, juce::Label& l, const juce::String& text, const juce::String& tip)
-    {
-        s.setSliderStyle (juce::Slider::LinearHorizontal);
-        s.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
-        s.setRange (0.0, 1.0, 0.01);
-        s.setTooltip (tip);
-        addAndMakeVisible (s);
-        l.setText (text, juce::dontSendNotification);
-        l.setColour (juce::Label::textColourId, dimText);
-        l.setFont (juce::FontOptions (12.0f));
-        addAndMakeVisible (l);
-    };
-    setupSlider (sensitivity, sensLabel, tr ("Sensibilidad de golpes"), tr ("Más alto = detecta también los golpes más suaves"));
-    setupSlider (separation, sepLabel, tr ("Separación de sonidos"), tr ("Más alto = separa en más sonidos distintos. Más bajo = junta sonidos parecidos"));
+    addSamplesButton.setButtonText ("2. Agregar samples");
+    addSamplesButton.setTooltip (tr ("Elige uno o varios samples (kick, congas, güiro...). También puedes arrastrarlos a la ventana."));
+    addSamplesButton.onClick = [this] { chooseSamples (false); };
+    addAndMakeVisible (addSamplesButton);
+    addFolderButton.setButtonText ("Agregar carpeta");
+    addFolderButton.setTooltip ("Agrega todos los samples de una carpeta (y sus subcarpetas)");
+    addFolderButton.onClick = [this] { chooseSamples (true); };
+    addAndMakeVisible (addFolderButton);
+    clearSamplesButton.setButtonText ("Quitar");
+    clearSamplesButton.setTooltip ("Quita tus samples (la biblioteca incluida se mantiene si esta activada)");
+    clearSamplesButton.onClick = [this] { proc.clearSamples(); };
+    addAndMakeVisible (clearSamplesButton);
+    samplesInfo.setColour (juce::Label::textColourId, dimText);
+    addAndMakeVisible (samplesInfo);
+
+    libraryToggle.setButtonText (tr ("Biblioteca de percusión incluida"));
+    libraryToggle.setTooltip (tr ("Congas, quinto, tumba, bongós y güiro (libres de derechos, CC0) para completar lo que falte"));
+    libraryToggle.setToggleState (proc.getIncludeLibrary(), juce::dontSendNotification);
+    libraryToggle.onClick = [this] { proc.setIncludeLibrary (libraryToggle.getToggleState()); };
+    addAndMakeVisible (libraryToggle);
+
+    sensitivity.setSliderStyle (juce::Slider::LinearHorizontal);
+    sensitivity.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+    sensitivity.setRange (0.0, 1.0, 0.01);
     sensitivity.setValue (proc.settings.sensitivity, juce::dontSendNotification);
-    separation.setValue (proc.settings.separation, juce::dontSendNotification);
+    sensitivity.setTooltip (tr ("Más alto = también reconoce los golpes suaves"));
     sensitivity.onValueChange = [this] { proc.settings.sensitivity = (float) sensitivity.getValue(); };
-    separation.onValueChange = [this] { proc.settings.separation = (float) separation.getValue(); };
-    sensitivity.onDragEnd = [this] { proc.startAnalysis(); };
-    separation.onDragEnd = [this] { proc.startAnalysis(); };
+    sensitivity.onDragEnd = [this] { proc.startRebuild(); };
+    addAndMakeVisible (sensitivity);
+    sensLabel.setText ("Sensibilidad", juce::dontSendNotification);
+    sensLabel.setColour (juce::Label::textColourId, dimText);
+    sensLabel.setFont (juce::FontOptions (12.0f));
+    addAndMakeVisible (sensLabel);
 
-    splitToggle.setButtonText ("Golpes dobles");
-    splitToggle.setTooltip ("Detecta cuando suenan dos sonidos a la vez (por ejemplo kick + hi-hat)");
-    splitToggle.setToggleState (proc.settings.splitSimultaneous, juce::dontSendNotification);
-    splitToggle.onClick = [this] { proc.settings.splitSimultaneous = splitToggle.getToggleState(); proc.startAnalysis(); };
-    addAndMakeVisible (splitToggle);
+    rebuildButton.setButtonText ("3. Rehacer");
+    rebuildButton.setColour (juce::TextButton::buttonColourId, accent.withAlpha (0.8f));
+    rebuildButton.onClick = [this] { proc.startRebuild(); };
+    addAndMakeVisible (rebuildButton);
 
-    stemsToggle.setButtonText ("Separar stems");
-    stemsToggle.setTooltip (tr ("Separa el loop en Kick, Snare, Hi-hats, Percusión y Resto (bajo, melodía) antes de analizar. "
-                                "Así cada golpe se reconoce sin lo que suena encima."));
-    stemsToggle.setToggleState (proc.settings.separateStems, juce::dontSendNotification);
-    stemsToggle.onClick = [this]
-    {
-        proc.settings.separateStems = stemsToggle.getToggleState();
-        splitToggle.setEnabled (! proc.settings.separateStems);
-        splitToggle.setVisible (! proc.settings.separateStems);
-        refitToggle.setVisible (proc.settings.separateStems);
-        proc.startAnalysis();
-    };
-    addAndMakeVisible (stemsToggle);
-
-    refitToggle.setButtonText (tr ("Por repetición"));
-    refitToggle.setTooltip (tr ("Aprende cómo suena cada sonido a partir de sus repeticiones y reconoce cada golpe con esa huella. "
-                                "Detecta cuando un golpe trae otro sonido encima (por ejemplo un hi-hat sobre el kick)."));
-    refitToggle.setToggleState (proc.settings.refitByRepetition, juce::dontSendNotification);
-    refitToggle.onClick = [this] { proc.settings.refitByRepetition = refitToggle.getToggleState(); proc.startAnalysis(); };
-    addChildComponent (refitToggle);
-    splitToggle.setEnabled (! proc.settings.separateStems);
-    refitToggle.setVisible (proc.settings.separateStems);
-    splitToggle.setVisible (! proc.settings.separateStems);
-
-    stemsLabel.setText (tr ("Oír stems:"), juce::dontSendNotification);
-    stemsLabel.setColour (juce::Label::textColourId, dimText);
-    addAndMakeVisible (stemsLabel);
-    const char* stemShort[] = { "Kick", "Snare / Clap", "Hi-Hats", "", "Resto" };
-    for (int i = 0; i < redrum::numStems; ++i)
-    {
-        stemButtons[i].setButtonText (i == redrum::stemPerc ? tr ("Percusión") : juce::String (stemShort[i]));
-        stemButtons[i].setTooltip (tr ("Escucha el stem \"") + redrum::stemName (i) + tr ("\" (clic otra vez para detener)"));
-        stemButtons[i].setClickingTogglesState (false);
-        stemButtons[i].onClick = [this, i] { proc.auditionStem (i); updateStemButtons(); };
-        addAndMakeVisible (stemButtons[i]);
-    }
-    exportStemsButton.setButtonText ("Exportar stems");
-    exportStemsButton.setTooltip ("Guarda los 5 stems como archivos WAV en una carpeta");
-    exportStemsButton.onClick = [this]
-    {
-        chooser = std::make_unique<juce::FileChooser> ("Elige la carpeta para los stems", proc.getLoopFile().getParentDirectory());
-        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectDirectories,
-                              [this] (const juce::FileChooser& fc)
-                              {
-                                  auto f = fc.getResult();
-                                  if (f == juce::File()) return;
-                                  showMessage (proc.exportStems (f) ? "Stems guardados en " + f.getFullPathName() : "No se pudieron guardar los stems");
-                              });
-    };
-    addAndMakeVisible (exportStemsButton);
-
-    analyseButton.setButtonText ("Analizar de nuevo");
-    analyseButton.onClick = [this] { proc.startAnalysis(); };
-    addAndMakeVisible (analyseButton);
-
-    status.setFont (juce::FontOptions (18.0f, juce::Font::bold));
+    status.setFont (juce::FontOptions (17.0f, juce::Font::bold));
     status.setColour (juce::Label::textColourId, textCol);
     addAndMakeVisible (status);
+
+    missingLabel.setColour (juce::Label::textColourId, juce::Colour (0xffffd166));
+    missingLabel.setFont (juce::FontOptions (13.0f));
+    addChildComponent (missingLabel);
+    listenMissingButton.setButtonText (tr ("Oír lo que falta"));
+    listenMissingButton.setTooltip ("Escucha los golpes de tu loop para los que no hay un sample adecuado");
+    listenMissingButton.onClick = [this] { proc.auditionMissing(); };
+    addChildComponent (listenMissingButton);
 
     addAndMakeVisible (waveform);
     addAndMakeVisible (lanes);
@@ -723,22 +638,16 @@ ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
     hint.setColour (juce::Label::textColourId, dimText);
     addAndMakeVisible (hint);
 
-    slotViewport.setViewedComponent (&slotContainer, false);
-    slotViewport.setScrollBarsShown (true, false);
-    addAndMakeVisible (slotViewport);
+    rowViewport.setViewedComponent (&rowContainer, false);
+    rowViewport.setScrollBarsShown (true, false);
+    addAndMakeVisible (rowViewport);
 
-    playButton.setClickingTogglesState (false);
     playButton.onClick = [this] { proc.setPlaying (! proc.isPlaying()); playButton.setButtonText (proc.isPlaying() ? "Detener" : "Reproducir"); };
     playButton.setButtonText ("Reproducir");
     addAndMakeVisible (playButton);
-
     monitorOrig.setButtonText ("Original");
     monitorNew.setButtonText ("Nuevo");
-    for (auto* b : { &monitorOrig, &monitorNew })
-    {
-        b->setClickingTogglesState (false);
-        addAndMakeVisible (b);
-    }
+    for (auto* b : { &monitorOrig, &monitorNew }) { b->setClickingTogglesState (false); addAndMakeVisible (b); }
     monitorOrig.setConnectedEdges (juce::Button::ConnectedOnRight);
     monitorNew.setConnectedEdges (juce::Button::ConnectedOnLeft);
     monitorOrig.onClick = [this] { proc.apvts.getParameter ("monitor")->setValueNotifyingHost (0.0f); updateMonitorButtons(); };
@@ -751,15 +660,14 @@ ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
 
     dynamicsToggle.setButtonText (tr ("Dinámica"));
     dynamicsToggle.setTooltip ("Respeta la fuerza de cada golpe del original");
-    dynamicsToggle.setToggleState (proc.useDynamics, juce::dontSendNotification);
-    dynamicsToggle.onClick = [this] { proc.useDynamics = dynamicsToggle.getToggleState(); proc.rerender(); };
+    dynamicsToggle.setToggleState (proc.settings.dynamics, juce::dontSendNotification);
+    dynamicsToggle.onClick = [this] { proc.settings.dynamics = dynamicsToggle.getToggleState(); proc.rerender(); };
     addAndMakeVisible (dynamicsToggle);
-
-    wrapToggle.setButtonText ("Colas al inicio");
-    wrapToggle.setTooltip ("Las colas que pasan del final del loop suenan al principio (para que el loop se repita sin cortes)");
-    wrapToggle.setToggleState (proc.wrapTails, juce::dontSendNotification);
-    wrapToggle.onClick = [this] { proc.wrapTails = wrapToggle.getToggleState(); proc.rerender(); };
-    addAndMakeVisible (wrapToggle);
+    chokeToggle.setButtonText ("Cortar sonido anterior");
+    chokeToggle.setTooltip ("Cada golpe apaga lo que seguia sonando en el mismo tambor, como un percusionista real");
+    chokeToggle.setToggleState (proc.settings.choke, juce::dontSendNotification);
+    chokeToggle.onClick = [this] { proc.settings.choke = chokeToggle.getToggleState(); proc.rerender(); };
+    addAndMakeVisible (chokeToggle);
 
     level.setSliderStyle (juce::Slider::LinearHorizontal);
     level.setTextBoxStyle (juce::Slider::TextBoxRight, false, 64, 18);
@@ -782,7 +690,6 @@ ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
     exportWavButton.setButtonText ("Exportar WAV");
     exportWavButton.onClick = [this]
     {
-        if (! proc.hasRendered()) { showMessage ("Primero carga al menos un sample en una casilla"); return; }
         auto def = proc.getLoopFile().getSiblingFile (proc.getLoopFile().getFileNameWithoutExtension() + "_ReDrum.wav");
         chooser = std::make_unique<juce::FileChooser> ("Guardar loop nuevo", def, "*.wav");
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
@@ -795,11 +702,9 @@ ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
                               });
     };
     addAndMakeVisible (exportWavButton);
-
     exportMidiButton.setButtonText ("Exportar MIDI");
     exportMidiButton.onClick = [this]
     {
-        if (proc.getAnalysis().hits.empty()) { showMessage ("Primero carga y analiza un loop"); return; }
         auto def = proc.getLoopFile().getSiblingFile (proc.getLoopFile().getFileNameWithoutExtension() + "_ReDrum.mid");
         chooser = std::make_unique<juce::FileChooser> ("Guardar MIDI", def, "*.mid");
         chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::warnAboutOverwriting,
@@ -817,8 +722,8 @@ ReDrumEditor::ReDrumEditor (ReDrumProcessor& p)
 
     proc.addChangeListener (this);
     setResizable (true, true);
-    setResizeLimits (900, 680, 1800, 1400);
-    setSize (1040, 860);
+    setResizeLimits (980, 700, 1900, 1400);
+    setSize (1120, 880);
     refreshAll();
     startTimerHz (8);
 }
@@ -849,87 +754,88 @@ void ReDrumEditor::updateMonitorButtons()
     monitorNew.setToggleState (isNew, juce::dontSendNotification);
 }
 
-void ReDrumEditor::rebuildSlots()
+void ReDrumEditor::rebuildRows()
 {
     rows.clear();
-    slotContainer.removeAllChildren();
+    rowContainer.removeAllChildren();
     for (int i = 0; i < (int) proc.slots.size(); ++i)
     {
-        rows.push_back (std::make_unique<ui::SlotRow> (proc, i, [this] (const juce::String& m) { showMessage (m); }));
-        slotContainer.addAndMakeVisible (*rows.back());
+        rows.push_back (std::make_unique<ui::InstrumentRow> (proc, i));
+        rowContainer.addAndMakeVisible (*rows.back());
     }
     resized();
 }
 
 void ReDrumEditor::refreshAll()
 {
-    if (rows.size() != proc.slots.size()) rebuildSlots();
+    if (rows.size() != proc.slots.size()) rebuildRows();
     for (auto& r : rows) r->refresh();
 
     loopName.setText (proc.hasLoop() ? proc.getLoopFile().getFileName() + "   (" + juce::String (proc.getLoop().getNumSamples() / proc.getLoopRate(), 2) + " s)"
                                      : juce::String ("Sin loop cargado"),
                       juce::dontSendNotification);
+    const int nFiles = proc.getSampleFiles().size();
+    samplesInfo.setText (nFiles == 0 ? tr ("Ningún sample tuyo todavía") : juce::String (nFiles) + (nFiles == 1 ? " sample tuyo" : " samples tuyos"),
+                         juce::dontSendNotification);
+    clearSamplesButton.setEnabled (nFiles > 0);
 
+    const auto& r = proc.getResult();
     juce::String st;
-    const auto& a = proc.getAnalysis();
     if (transientMessage.isNotEmpty() && juce::Time::getMillisecondCounter() - messageTime < 6000)
         st = transientMessage;
-    else if (proc.isAnalysing())
-        st = tr ("Analizando el loop") + juce::String::repeatedString (".", 1 + spinner % 3);
+    else if (proc.isWorking())
+        st = proc.getProgressText() + juce::String::repeatedString (".", spinner % 4);
     else if (! proc.hasLoop())
-        st = tr ("1. Carga tu loop de percusión de mala calidad");
-    else if (a.sounds.empty())
-        st = tr ("No se encontraron golpes. Sube la sensibilidad y vuelve a analizar.");
-    else
-    {
-        int loaded = 0;
-        for (auto& s : proc.slots) loaded += s.hasSample() ? 1 : 0;
-        st = "Se detectaron " + juce::String ((int) a.sounds.size()) + (a.sounds.size() == 1 ? " sonido" : " sonidos distintos")
-             + " en " + juce::String ((int) a.hits.size()) + " golpes";
-        if (a.combinedHits > 0) st << " (" << a.combinedHits << " dobles)";
-        st << "   |   " << tr ("Samples cargados: ") << loaded << " de " << (int) a.sounds.size();
-    }
+        st = tr ("Carga tu loop de percusión y agrega tus samples. Luego presiona Rehacer.");
+    else if (proc.getLastError().isNotEmpty())
+        st = proc.getLastError();
+    else if (r.valid())
+        st = "Loop rehecho: " + juce::String ((int) r.hits.size()) + " golpes con " + juce::String ((int) r.insts.size())
+             + " sonidos   (" + juce::String ((int) r.onsets.size()) + " golpes en el original)";
     status.setText (st, juce::dontSendNotification);
 
-    analyseButton.setEnabled (proc.hasLoop() && ! proc.isAnalysing());
+    const bool showMissing = ! proc.isWorking() && r.valid() && ! r.missing.empty();
+    missingLabel.setVisible (showMissing);
+    listenMissingButton.setVisible (showMissing);
+    if (showMissing)
+    {
+        juce::String m = tr ("Faltan samples para ") + juce::String ((int) r.missing.size()) + (r.missing.size() == 1 ? " golpe: " : " golpes: ");
+        int shown = 0;
+        for (auto& ms : r.missing)
+        {
+            if (shown++ == 6) { m << "..."; break; }
+            m << juce::String (ms.time, 2) << " s (" << ms.region;
+            if (ms.pitchHz > 0 && ms.region != "agudos") m << ", ~" << juce::roundToInt (ms.pitchHz) << " Hz";
+            m << ")   ";
+        }
+        missingLabel.setText (m, juce::dontSendNotification);
+    }
+
+    rebuildButton.setEnabled (proc.hasLoop() && ! proc.isWorking());
     const bool canExport = proc.hasRendered();
     exportWavButton.setEnabled (canExport);
     dragWav.setEnabled (canExport);
-    exportMidiButton.setEnabled (! a.hits.empty());
-    dragMidi.setEnabled (! a.hits.empty());
+    exportMidiButton.setEnabled (canExport);
+    dragMidi.setEnabled (canExport);
     playButton.setEnabled (proc.hasLoop());
     playButton.setButtonText (proc.isPlaying() ? "Detener" : "Reproducir");
     updateMonitorButtons();
-    updateStemButtons();
     waveform.refresh();
     lanes.refresh();
     if (lanes.getHeight() != lanes.preferredHeight() && getHeight() > 0) resized();
-}
-
-void ReDrumEditor::updateStemButtons()
-{
-    const bool has = proc.hasStems();
-    const int playingStem = proc.getAuditionStem();
-    for (int i = 0; i < redrum::numStems; ++i)
-    {
-        stemButtons[i].setEnabled (has);
-        stemButtons[i].setToggleState (playingStem == i, juce::dontSendNotification);
-    }
-    exportStemsButton.setEnabled (has);
 }
 
 void ReDrumEditor::changeListenerCallback (juce::ChangeBroadcaster*) { refreshAll(); }
 
 void ReDrumEditor::timerCallback()
 {
-    if (proc.isAnalysing()) { ++spinner; refreshAll(); }
+    if (proc.isWorking()) { ++spinner; refreshAll(); }
     else if (transientMessage.isNotEmpty() && juce::Time::getMillisecondCounter() - messageTime >= 6000)
     {
         transientMessage.clear();
         refreshAll();
     }
     updateMonitorButtons();
-    updateStemButtons();
 }
 
 void ReDrumEditor::chooseLoop()
@@ -945,14 +851,45 @@ void ReDrumEditor::chooseLoop()
                           });
 }
 
-void ReDrumEditor::filesDropped (const juce::StringArray& files, int, int)
+void ReDrumEditor::chooseSamples (bool folders)
+{
+    const auto start = proc.getSampleFiles().isEmpty() ? juce::File() : proc.getSampleFiles().getLast().getParentDirectory();
+    chooser = std::make_unique<juce::FileChooser> (folders ? "Elige una carpeta de samples" : "Elige tus samples", start, audioWildcard());
+    const int flags = juce::FileBrowserComponent::openMode
+                      | (folders ? juce::FileBrowserComponent::canSelectDirectories
+                                 : juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectMultipleItems);
+    chooser->launchAsync (flags, [this] (const juce::FileChooser& fc)
+    {
+        const auto files = fc.getResults();
+        if (files.isEmpty()) return;
+        const int n = proc.addSamples (files);
+        showMessage (n > 0 ? "Agregados " + juce::String (n) + (n == 1 ? " sample" : " samples") : tr ("No se encontraron samples nuevos ahí"));
+    });
+}
+
+juce::Rectangle<int> ReDrumEditor::loopDropArea() const
+{
+    return waveform.getBounds();
+}
+
+void ReDrumEditor::filesDropped (const juce::StringArray& files, int x, int y)
 {
     dragOver = false;
     repaint();
     if (files.isEmpty()) return;
-    juce::String err;
-    if (! proc.loadLoop (juce::File (files[0]), err)) showMessage (err);
-    else bpmValue.setText (juce::String (proc.suggestedBpm(), 2), juce::dontSendNotification);
+    // sobre la forma de onda (o si todavia no hay loop y es un solo archivo): es el loop
+    const bool asLoop = loopDropArea().contains (x, y) || (! proc.hasLoop() && files.size() == 1 && ! juce::File (files[0]).isDirectory());
+    if (asLoop)
+    {
+        juce::String err;
+        if (! proc.loadLoop (juce::File (files[0]), err)) showMessage (err);
+        else bpmValue.setText (juce::String (proc.suggestedBpm(), 2), juce::dontSendNotification);
+        return;
+    }
+    juce::Array<juce::File> fs;
+    for (auto& f : files) fs.add (juce::File (f));
+    const int n = proc.addSamples (fs);
+    showMessage (n > 0 ? "Agregados " + juce::String (n) + (n == 1 ? " sample" : " samples") : tr ("No se encontraron samples nuevos"));
 }
 
 void ReDrumEditor::paint (juce::Graphics& g)
@@ -964,20 +901,20 @@ void ReDrumEditor::paint (juce::Graphics& g)
     g.drawText ("ReDrum", top.removeFromLeft (120), juce::Justification::centredLeft);
     g.setColour (dimText);
     g.setFont (juce::FontOptions (13.0f));
-    g.drawText (tr ("Reconoce los sonidos de tu loop y lo rearma con tus samples"), top, juce::Justification::centredLeft);
+    g.drawText (tr ("Rehace tu loop de percusión con tus samples, usando el original como guía"), top, juce::Justification::centredLeft);
 }
 
 void ReDrumEditor::paintOverChildren (juce::Graphics& g)
 {
-    if (dragOver)
-    {
-        g.setColour (accent.withAlpha (0.12f));
-        g.fillRect (waveform.getBounds());
-        g.setColour (accent);
-        g.drawRect (waveform.getBounds(), 2);
-    }
-    if (proc.hasLoop() && proc.slots.empty() && ! proc.isAnalysing())
-        return;
+    if (! dragOver) return;
+    const bool overLoop = loopDropArea().contains (dragPos) || ! proc.hasLoop();
+    auto area = overLoop ? loopDropArea() : rowViewport.getBounds();
+    g.setColour (accent.withAlpha (0.12f));
+    g.fillRect (area);
+    g.setColour (accent);
+    g.drawRect (area, 2);
+    g.setFont (juce::FontOptions (16.0f, juce::Font::bold));
+    g.drawText (overLoop ? tr ("Soltar aquí: usar como loop") : tr ("Soltar aquí: agregar como samples"), area, juce::Justification::centred);
 }
 
 void ReDrumEditor::resized()
@@ -986,19 +923,9 @@ void ReDrumEditor::resized()
     r.removeFromTop (44);
 
     auto row1 = r.removeFromTop (34);
-    loadLoopButton.setBounds (row1.removeFromLeft (120));
-    row1.removeFromLeft (10);
-    analyseButton.setBounds (row1.removeFromRight (140));
-    row1.removeFromRight (10);
-    splitToggle.setBounds (row1.removeFromRight (124));
-    refitToggle.setBounds (splitToggle.getBounds());
-    stemsToggle.setBounds (row1.removeFromRight (124));
-    row1.removeFromRight (6);
-    {
-        auto s = row1.removeFromRight (150);
-        sepLabel.setBounds (s.removeFromTop (14));
-        separation.setBounds (s);
-    }
+    loadLoopButton.setBounds (row1.removeFromLeft (130));
+    row1.removeFromLeft (8);
+    rebuildButton.setBounds (row1.removeFromRight (130));
     row1.removeFromRight (10);
     {
         auto s = row1.removeFromRight (150);
@@ -1008,8 +935,24 @@ void ReDrumEditor::resized()
     row1.removeFromRight (10);
     loopName.setBounds (row1);
 
-    r.removeFromTop (8);
-    status.setBounds (r.removeFromTop (28));
+    r.removeFromTop (6);
+    auto row2 = r.removeFromTop (32);
+    addSamplesButton.setBounds (row2.removeFromLeft (150));
+    row2.removeFromLeft (6);
+    addFolderButton.setBounds (row2.removeFromLeft (130));
+    row2.removeFromLeft (6);
+    clearSamplesButton.setBounds (row2.removeFromLeft (70));
+    row2.removeFromLeft (10);
+    libraryToggle.setBounds (row2.removeFromRight (260));
+    samplesInfo.setBounds (row2);
+
+    r.removeFromTop (6);
+    status.setBounds (r.removeFromTop (26));
+    {
+        auto m = r.removeFromTop (26);
+        listenMissingButton.setBounds (m.removeFromRight (140).reduced (0, 1));
+        missingLabel.setBounds (m);
+    }
     r.removeFromTop (4);
 
     auto footer = r.removeFromBottom (90);
@@ -1022,7 +965,7 @@ void ReDrumEditor::resized()
         f1.removeFromLeft (14);
         followToggle.setBounds (f1.removeFromLeft (130));
         dynamicsToggle.setBounds (f1.removeFromLeft (100));
-        wrapToggle.setBounds (f1.removeFromLeft (130));
+        chokeToggle.setBounds (f1.removeFromLeft (190));
         f1.removeFromLeft (10);
         levelLabel.setBounds (f1.removeFromLeft (64));
         level.setBounds (f1.removeFromLeft (200));
@@ -1040,26 +983,16 @@ void ReDrumEditor::resized()
         dragMidi.setBounds (f2.removeFromLeft (140));
     }
 
-    const int waveH = juce::jlimit (110, 220, (int) (r.getHeight() * 0.24f));
+    const int waveH = juce::jlimit (110, 200, (int) (r.getHeight() * 0.22f));
     waveform.setBounds (r.removeFromTop (waveH));
     r.removeFromTop (4);
     lanes.setBounds (r.removeFromTop (lanes.preferredHeight()));
     hint.setBounds (r.removeFromTop (20));
-    {
-        auto sr = r.removeFromTop (30).reduced (0, 2);
-        stemsLabel.setBounds (sr.removeFromLeft (80));
-        for (int i = 0; i < redrum::numStems; ++i)
-        {
-            stemButtons[i].setBounds (sr.removeFromLeft (110));
-            sr.removeFromLeft (6);
-        }
-        exportStemsButton.setBounds (sr.removeFromRight (140));
-    }
-    r.removeFromTop (6);
-    slotViewport.setBounds (r);
-    const int rowH = 56;
-    slotContainer.setSize (r.getWidth() - (rows.size() * rowH > (size_t) r.getHeight() ? slotViewport.getScrollBarThickness() : 0),
-                           (int) rows.size() * rowH);
+    r.removeFromTop (4);
+    rowViewport.setBounds (r);
+    const int rowH = 52;
+    rowContainer.setSize (r.getWidth() - (rows.size() * rowH > (size_t) r.getHeight() ? rowViewport.getScrollBarThickness() : 0),
+                          (int) rows.size() * rowH);
     for (size_t i = 0; i < rows.size(); ++i)
-        rows[i]->setBounds (0, (int) i * rowH, slotContainer.getWidth(), rowH);
+        rows[i]->setBounds (0, (int) i * rowH, rowContainer.getWidth(), rowH);
 }

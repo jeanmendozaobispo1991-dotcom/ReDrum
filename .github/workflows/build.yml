@@ -19,11 +19,13 @@ jobs:
       - name: Compilar prueba
         run: |
           cmake -S ReDrum -B build -DCMAKE_BUILD_TYPE=Release -DREDRUM_COPY=OFF -DREDRUM_TESTS=ON
-          cmake --build build --config Release --target AnalyzerTest --parallel
+          cmake --build build --config Release --target AnalyzerTest RebuildTest --parallel
       - name: Ejecutar prueba (loop de bateria)
         run: ./build/AnalyzerTest_artefacts/Release/AnalyzerTest
       - name: Ejecutar prueba dificil (bateria con bajo y acordes)
         run: REDRUM_HARD=1 ./build/AnalyzerTest_artefacts/Release/AnalyzerTest
+      - name: Prueba del rehecho (loop armado con la biblioteca, golpes conocidos)
+        run: ./build/RebuildTest_artefacts/Release/RebuildTest --sintetico ReDrum/Library
 
   build:
     strategy:

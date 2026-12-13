@@ -33,9 +33,7 @@ private:
     double lastPlayPos = -1;
 };
 
-// Vista tipo Melodyne: una fila por sonido y un bloque por golpe (tamano = fuerza).
-// Arrastrar un bloque a otra fila lo cambia de sonido; de lado, lo mueve en el tiempo.
-// Doble clic en un espacio vacio agrega un golpe; clic derecho o Supr lo borra.
+// Vista tipo Melodyne: una fila por instrumento y un bloque por golpe (tamano = fuerza).
 class LanesView : public juce::Component, private juce::Timer
 {
 public:
@@ -67,30 +65,21 @@ private:
     double lastPlayPos = -1;
 };
 
-// Una casilla: un sonido detectado y el sample que lo reemplaza.
-class SlotRow : public juce::Component, public juce::FileDragAndDropTarget
+// Una fila por instrumento: de que sample sale, cuantos golpes, escuchar y volumen.
+class InstrumentRow : public juce::Component
 {
 public:
-    SlotRow (ReDrumProcessor& p, int index, std::function<void (const juce::String&)> onMessage);
+    InstrumentRow (ReDrumProcessor& p, int index);
     void refresh();
     void paint (juce::Graphics&) override;
     void resized() override;
-    bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
-    void filesDropped (const juce::StringArray& files, int, int) override;
-    void fileDragEnter (const juce::StringArray&, int, int) override { dragOver = true; repaint(); }
-    void fileDragExit (const juce::StringArray&) override { dragOver = false; repaint(); }
 
 private:
-    void chooseFile();
     ReDrumProcessor& proc;
     const int index;
-    std::function<void (const juce::String&)> message;
-    juce::ComboBox name;
-    juce::Label count;
-    juce::TextButton playOrig, sampleButton, playMine, clear;
+    juce::Label name, info;
+    juce::TextButton playOrig, playMine;
     juce::Slider volume;
-    std::unique_ptr<juce::FileChooser> chooser;
-    bool dragOver = false;
 };
 
 // Boton que se puede arrastrar al DAW (crea el archivo al empezar a arrastrar).
@@ -120,42 +109,42 @@ public:
     void resized() override;
 
     bool isInterestedInFileDrag (const juce::StringArray&) override { return true; }
-    void filesDropped (const juce::StringArray& files, int, int) override;
-    void fileDragEnter (const juce::StringArray&, int, int) override { dragOver = true; repaint(); }
+    void filesDropped (const juce::StringArray& files, int x, int y) override;
+    void fileDragEnter (const juce::StringArray&, int x, int y) override { dragOver = true; dragPos = { x, y }; repaint(); }
+    void fileDragMove (const juce::StringArray&, int x, int y) override { dragPos = { x, y }; repaint(); }
     void fileDragExit (const juce::StringArray&) override { dragOver = false; repaint(); }
 
 private:
     void changeListenerCallback (juce::ChangeBroadcaster*) override;
     void timerCallback() override;
     void refreshAll();
-    void rebuildSlots();
+    void rebuildRows();
     void chooseLoop();
+    void chooseSamples (bool folders);
     void showMessage (const juce::String& text);
     void updateMonitorButtons();
-    void updateStemButtons();
     double currentBpm() const;
+    juce::Rectangle<int> loopDropArea() const;
 
     ReDrumProcessor& proc;
     juce::LookAndFeel_V4 laf;
 
-    juce::TextButton loadLoopButton, analyseButton;
-    juce::Label loopName, status, sensLabel, sepLabel;
-    juce::Slider sensitivity, separation;
-    juce::ToggleButton splitToggle, stemsToggle, refitToggle;
-    juce::Label stemsLabel;
-    juce::TextButton stemButtons[redrum::numStems];
-    juce::TextButton exportStemsButton;
+    juce::TextButton loadLoopButton, addSamplesButton, addFolderButton, clearSamplesButton, rebuildButton;
+    juce::Label loopName, samplesInfo, sensLabel, status, missingLabel;
+    juce::ToggleButton libraryToggle;
+    juce::Slider sensitivity;
+    juce::TextButton listenMissingButton;
 
     ui::WaveformView waveform;
     ui::LanesView lanes;
     juce::Label hint;
 
-    juce::Viewport slotViewport;
-    juce::Component slotContainer;
-    std::vector<std::unique_ptr<ui::SlotRow>> rows;
+    juce::Viewport rowViewport;
+    juce::Component rowContainer;
+    std::vector<std::unique_ptr<ui::InstrumentRow>> rows;
 
     juce::TextButton playButton, monitorOrig, monitorNew, exportWavButton, exportMidiButton;
-    juce::ToggleButton followToggle, dynamicsToggle, wrapToggle;
+    juce::ToggleButton followToggle, dynamicsToggle, chokeToggle;
     juce::Slider level;
     juce::Label levelLabel, bpmLabel, bpmValue;
     ui::DragOutButton dragWav, dragMidi;
@@ -167,6 +156,7 @@ private:
     juce::String transientMessage;
     juce::uint32 messageTime = 0;
     bool dragOver = false;
+    juce::Point<int> dragPos;
     int spinner = 0;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (ReDrumEditor)

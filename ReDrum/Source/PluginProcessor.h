@@ -4,18 +4,17 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_events/juce_events.h>
 #include "Analyzer.h"
-#include "Separator.h"
+#include "Rebuilder.h"
 
-// Una casilla: un sonido detectado en el loop y el sample del usuario que lo reemplaza.
+// Una fila de la interfaz: un instrumento del rehecho (articulacion + afinacion).
 struct Slot
 {
-    juce::String label;               // nombre visible (Kick, Snare 2...)
-    juce::String category;            // tipo base, para el MIDI
-    juce::File file;                  // sample de reemplazo
-    juce::AudioBuffer<float> sample;  // audio del sample
-    double sampleRate = 44100.0;
+    juce::String label;       // nombre visible
+    juce::String category;    // familia: kick, ruido o tonal
+    juce::String sampleName;  // de que sample sale
+    bool fromLibrary = false;
     float volume = 1.0f;
-    bool hasSample() const { return sample.getNumSamples() > 0; }
+    bool hasSample() const { return true; }
 };
 
 class ReDrumProcessor : public juce::AudioProcessor,
@@ -54,26 +53,28 @@ public:
 
     // ---- Funciones para la interfaz (hilo de mensajes) ----
     bool loadLoop (const juce::File& file, juce::String& error);
-    void startAnalysis();
-    bool isAnalysing() const { return analysing.load(); }
+    int addSamples (const juce::Array<juce::File>& filesOrFolders);  // devuelve cuantos se agregaron
+    void clearSamples();
+    const juce::Array<juce::File>& getSampleFiles() const { return sampleFiles; }
+    void setIncludeLibrary (bool shouldInclude);
+    bool getIncludeLibrary() const { return includeLibrary; }
 
-    bool loadSlotSample (int slot, const juce::File& file, juce::String& error);
-    void clearSlotSample (int slot);
+    void startRebuild();
+    bool isWorking() const { return working.load(); }
+    juce::String getProgressText();
+    juce::String getLastError() const { return lastError; }
+
     void setSlotVolume (int slot, float volume);
-    void setSlotLabel (int slot, const juce::String& label);
-
     void setHitSound (int hit, int sound);
     void removeHit (int hit);
     void addHit (juce::int64 position, int sound);
-    void moveHit (int hit, juce::int64 newPosition, int newSound); // arrastrar un bloque
+    void moveHit (int hit, juce::int64 newPosition, int newSound);
     void rerender();
 
     void auditionOriginal (int slot);
     void auditionSample (int slot);
-    void auditionStem (int stem);      // reproduce un stem completo (otra vez = detener)
-    int getAuditionStem();             // -1 si no suena ningun stem
-    bool hasStems() const { return analysis.stems.size() == (size_t) redrum::numStems; }
-    bool exportStems (const juce::File& folder);
+    void auditionMissing();
+    void stopAudition();
 
     void setPlaying (bool shouldPlay);
     bool isPlaying() const { return playing.load(); }
@@ -86,50 +87,60 @@ public:
     double suggestedBpm() const;
 
     const redrum::Analysis& getAnalysis() const { return analysis; }
+    const redrum::RebuildResult& getResult() const { return result; }
     const juce::AudioBuffer<float>& getLoop() const { return loop; }
     const juce::AudioBuffer<float>& getRendered() const { return rendered; }
     double getLoopRate() const { return loopRate; }
     juce::File getLoopFile() const { return loopFile; }
     bool hasLoop() const { return loop.getNumSamples() > 0; }
-    bool hasRendered() const;
+    bool hasRendered() const { return rendered.getNumSamples() > 0 && ! result.hits.empty(); }
 
     std::vector<Slot> slots;
-    redrum::AnalysisSettings settings;
-    bool useDynamics = true;
-    bool wrapTails = true;
-
+    redrum::RebuildSettings settings;
     juce::AudioProcessorValueTreeState apvts;
     juce::AudioFormatManager formats;
 
 private:
-    void run() override;               // hilo de analisis
+    void run() override;               // hilo del rehecho
     void handleAsyncUpdate() override; // aplica el resultado en el hilo de mensajes
-    void applyAnalysis (redrum::Analysis result, bool keepSamples);
+    void syncView();                   // pasa el resultado a la vista (golpes y filas)
+    void sortHits();
     void rebuildPlayBuffers();
     void setAudition (const juce::AudioBuffer<float>& buffer, double rate);
     bool loadAudio (const juce::File& f, juce::AudioBuffer<float>& out, double& rate, juce::String& error, double maxSeconds);
-    static juce::String categoryFromLabel (const juce::String& label);
+    void setProgress (const juce::String& text);
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
 
     juce::File loopFile;
-    juce::AudioBuffer<float> loop;      // loop original (estereo o mono)
+    juce::AudioBuffer<float> loop;
+    redrum::Mono loopMono;
     double loopRate = 44100.0;
-    redrum::Analysis analysis;
-    juce::AudioBuffer<float> rendered;  // loop rehecho a la frecuencia del loop
+    juce::Array<juce::File> sampleFiles;
+    bool includeLibrary = true;
 
-    // analisis en segundo plano
-    std::atomic<bool> analysing { false };
-    juce::CriticalSection resultLock;
-    std::unique_ptr<redrum::Analysis> pendingResult;
-    juce::AudioBuffer<float> analysisInput;
-    redrum::AnalysisSettings analysisSettings;
+    redrum::RebuildResult result;
+    redrum::Mono renderedMono;
+    juce::AudioBuffer<float> rendered;
+    redrum::Analysis analysis;         // vista: golpes y sonidos para la interfaz
+
+    // trabajo en segundo plano
+    std::atomic<bool> working { false };
+    juce::CriticalSection jobLock;
+    std::unique_ptr<redrum::RebuildResult> pendingResult;
+    redrum::Mono jobLoop;
+    double jobRate = 44100.0;
+    juce::Array<juce::File> jobFiles;
+    bool jobLibrary = true;
+    redrum::RebuildSettings jobSettings;
+    juce::String progressText, lastError;
+    std::map<juce::String, float> savedVolumes;
+    juce::String pendingHitsState;     // golpes editados guardados en el proyecto
 
     // reproduccion (protegida con un SpinLock; el hilo de audio nunca espera)
     juce::SpinLock playLock;
     std::unique_ptr<juce::AudioBuffer<float>> playOriginal, playRendered, playAudition;
     juce::int64 playPos = 0, auditionPos = 0;
-    int auditionStemIndex = -1;
     std::atomic<bool> playing { false };
     std::atomic<double> hostRate { 44100.0 };
     std::atomic<double> hostBpm { 0.0 };
